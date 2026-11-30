@@ -166,11 +166,11 @@ func TestNoMatchesSaysHowToRecover(t *testing.T) {
 	}
 }
 
-func TestDetailPrettyPrintsJSON(t *testing.T) {
-	m := newTestModel(t, `{"level":"error","msg":"boom","ctx":{"user":42}}`)
+func TestDetailLaysJSONOutAsATable(t *testing.T) {
+	m := newTestModel(t, `{"level":"error","msg":"boom","ctx":{"user":42},"db_repeated":[{"n":3,"sql":"SELECT 1"},{"n":2,"sql":"SELECT 2"}]}`)
 	press(m, "enter")
 	view := m.View()
-	for _, want := range []string{"stdin:1", "ERROR", `  "ctx": {`, `    "user": 42`} {
+	for _, want := range []string{"stdin:1", "ERROR", "msg ", "boom", "user=42", `- n=3 sql="SELECT 1"`, `- n=2 sql="SELECT 2"`} {
 		if !strings.Contains(view, want) {
 			t.Errorf("detail lacks %q:\n%s", want, view)
 		}
@@ -311,5 +311,16 @@ func TestSystemLinesToggle(t *testing.T) {
 	press(m, "s")
 	if len(m.visible) != 3 {
 		t.Errorf("s should show them: visible = %d", len(m.visible))
+	}
+}
+
+func TestRowsShowJSONAsASummary(t *testing.T) {
+	m := newTestModel(t, `{"time":"2026-11-30T10:00:00Z","level":"WARN","msg":"request","request_id":"r1","status":404,"route":"/media/:id","method":"GET"}`)
+	view := m.View()
+	if !strings.Contains(view, "2026-11-30T10:00:00.000Z request method=GET route=/media/:id status=404 request_id=r1") {
+		t.Errorf("row is not the summary:\n%s", view)
+	}
+	if strings.Contains(view, `"status"`) {
+		t.Errorf("row still shows raw JSON:\n%s", view)
 	}
 }

@@ -37,6 +37,7 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	query := fs.String("q", "", "start with this search (smart-case substring)")
 	level := fs.String("level", "", "start with this minimum level: debug, info, warn, error")
+	raw := fs.Bool("raw", false, "with -print: print JSON lines as they are, not as \"time LEVEL msg key=value ...\"")
 	print := fs.Bool("print", false, "print matching lines instead of opening the viewer (default when stdout is not a terminal)")
 	health := fs.Bool("health", false, "include health checks and local probes (hidden by default; h toggles them in the viewer)")
 	system := fs.Bool("system", false, "include the operating system's own lines from a VPS journal: kernel, logins, systemd, sshd (hidden by default; s toggles them in the viewer)")
@@ -92,7 +93,7 @@ Flags:
 		}
 		followSet := false
 		fs.Visit(func(fl *flag.Flag) { followSet = followSet || fl.Name == "follow" })
-		return viewRemote(*host, remoteArgs(*since, sources, *follow && (!printing || followSet)), printing, f, stdout, stderr)
+		return viewRemote(*host, remoteArgs(*since, sources, *follow && (!printing || followSet)), printing, *raw, f, stdout, stderr)
 	}
 
 	paths := fs.Args()
@@ -111,7 +112,7 @@ Flags:
 	// be `mini-bot logs --follow`, which never ends.
 	if len(paths) == 1 && readsStdin {
 		if printing {
-			return printLive(stdin, stdout, f)
+			return printLive(stdin, stdout, f, *raw)
 		}
 		return tui.Run(tui.Options{
 			Set: &load.Set{}, Filter: f, Version: Version, TTYInput: true,
@@ -124,13 +125,13 @@ Flags:
 		return err
 	}
 	if printing {
-		return printMatches(stdout, set, f)
+		return printMatches(stdout, set, f, *raw)
 	}
 	return tui.Run(tui.Options{Set: set, Filter: f, Version: Version, TTYInput: readsStdin})
 }
 
 // viewRemote shows (or prints) a host's journal, read over ssh.
-func viewRemote(host string, args []string, printing bool, f filter.Filter, stdout, stderr io.Writer) error {
+func viewRemote(host string, args []string, printing, raw bool, f filter.Filter, stdout, stderr io.Writer) error {
 	r, err := startRemote(host, args)
 	if err != nil {
 		return fmt.Errorf("running ssh: %w", err)
@@ -138,7 +139,7 @@ func viewRemote(host string, args []string, printing bool, f filter.Filter, stdo
 	var ended atomic.Bool
 	if printing {
 		// printLive returns nil only once ssh's output is exhausted.
-		err = printLive(r.stdout, stdout, f)
+		err = printLive(r.stdout, stdout, f, raw)
 		ended.Store(err == nil)
 	} else {
 		err = tui.Run(tui.Options{
@@ -179,12 +180,12 @@ func lines(r io.Reader, ended *atomic.Bool) <-chan string {
 
 // printLive filters stdin as it arrives and prints each match at once, so
 // `-print` over a following pipe behaves like grep --line-buffered.
-func printLive(r io.Reader, w io.Writer, f filter.Filter) error {
+func printLive(r io.Reader, w io.Writer, f filter.Filter, raw bool) error {
 	set := &load.Set{}
 	st := set.NewStream("stdin")
 	emit := func(from int) error {
 		for _, i := range f.ApplyFrom(set.Entries, set.Sources, from, nil) {
-			if err := writeEntry(w, set, &set.Entries[i]); err != nil {
+			if err := writeEntry(w, set, &set.Entries[i], raw); err != nil {
 				return err
 			}
 		}
@@ -207,21 +208,25 @@ func printLive(r io.Reader, w io.Writer, f filter.Filter) error {
 // writeEntry prints one entry, prefixed with its source when there is
 // more than one, as grep does — or when the line named its own service, so
 // a live stream does not change format once a second service appears.
-func writeEntry(w io.Writer, set *load.Set, e *logline.Entry) error {
+func writeEntry(w io.Writer, set *load.Set, e *logline.Entry, raw bool) error {
 	var err error
+	text := e.Printable()
+	if raw {
+		text = e.Text
+	}
 	if len(set.Sources) > 1 || e.Origin != "" {
-		_, err = fmt.Fprintf(w, "%s:%s\n", set.Sources[e.Source], e.Text)
+		_, err = fmt.Fprintf(w, "%s:%s\n", set.Sources[e.Source], text)
 	} else {
-		_, err = fmt.Fprintln(w, e.Text)
+		_, err = fmt.Fprintln(w, text)
 	}
 	return err
 }
 
 // printMatches writes the matching lines, prefixed with their source when
 // there is more than one, as grep does.
-func printMatches(w io.Writer, set *load.Set, f filter.Filter) error {
+func printMatches(w io.Writer, set *load.Set, f filter.Filter, raw bool) error {
 	for _, i := range f.Apply(set.Entries, set.Sources) {
-		if err := writeEntry(w, set, &set.Entries[i]); err != nil {
+		if err := writeEntry(w, set, &set.Entries[i], raw); err != nil {
 			return err
 		}
 	}
