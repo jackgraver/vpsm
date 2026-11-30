@@ -40,8 +40,12 @@ type Entry struct {
 
 	// Text is the line as shown and searched: the application's own output,
 	// with terminal escapes and control characters removed.
-	Text  string
-	Level Level
+	Text string
+	// Summary is a JSON line rewritten as "msg key=value ...", for display
+	// and -print; empty for anything that is not a JSON object. Text keeps
+	// the original, and a search matches either.
+	Summary string
+	Level   Level
 	// Time is zero when no timestamp was recognised.
 	Time time.Time
 	// Stream is "stdout" or "stderr" when the line came through Docker.
@@ -113,6 +117,7 @@ func (p *Parser) Next(raw string) (Entry, bool) {
 	text = Clean(text)
 	e := Entry{Source: p.Source, Line: p.line, Text: text, Stream: w.stream, Origin: w.origin, System: w.system, Noise: IsProbe(text)}
 	e.Level, e.Time = p.detect(text)
+	e.Summary, _ = summarize(text)
 	ownTime := !e.Time.IsZero()
 
 	if p.chains == nil {
@@ -131,7 +136,7 @@ func (p *Parser) Next(raw string) (Entry, bool) {
 		if !ownTime {
 			e.Time = w.stamp
 		}
-		e.Text = w.stamp.UTC().Format("2006-01-02T15:04:05.000Z") + " " + text
+		e.Text = stamp(w.stamp) + " " + text
 	}
 	if !seen {
 		c = &chain{}

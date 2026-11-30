@@ -89,7 +89,7 @@ func TestLivePrintStopsWhenItsReaderGoesAway(t *testing.T) {
 	defer w.Close()
 	go w.Write([]byte("first line\n")) // and then the pipe stays open, like --follow
 	done := make(chan error, 1)
-	go func() { done <- printLive(r, failingWriter{}, filter.Filter{}) }()
+	go func() { done <- printLive(r, failingWriter{}, filter.Filter{}, false) }()
 	select {
 	case err := <-done:
 		if err == nil {
@@ -103,10 +103,35 @@ func TestLivePrintStopsWhenItsReaderGoesAway(t *testing.T) {
 func TestLivePrintPrefixesServicesFromTheFirstLine(t *testing.T) {
 	in := strings.NewReader(`{"cursor":"1","src":"backend","msg":"a"}` + "\n" + `{"cursor":"2","src":"caddy","msg":"b"}` + "\n")
 	var out bytes.Buffer
-	if err := printLive(in, &out, filter.Filter{}); err != nil {
+	if err := printLive(in, &out, filter.Filter{}, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := out.String(); got != "backend:a\ncaddy:b\n" {
 		t.Errorf("output = %q", got)
+	}
+}
+
+const slogLine = `{"time":"2026-11-30T10:00:00.5Z","level":"WARN","msg":"request","event":"http.request","request_id":"r1","method":"GET","route":"/media/:id","status":404,"steps":["a","b"]}`
+
+func TestPrintSummarisesJSONLines(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	os.WriteFile(path, []byte(slogLine+"\n"), 0o644)
+
+	var out bytes.Buffer
+	// status=404 is what the summary shows, so it has to be searchable.
+	if err := run([]string{"-q", "status=404", path}, nil, &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	want := `2026-11-30T10:00:00.500Z WARN request event=http.request method=GET route=/media/:id status=404 request_id=r1 steps=["a","b"]` + "\n"
+	if out.String() != want {
+		t.Errorf("output = %q\nwant     %q", out.String(), want)
+	}
+
+	out.Reset()
+	if err := run([]string{"-raw", path}, nil, &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != slogLine+"\n" {
+		t.Errorf("-raw output = %q", out.String())
 	}
 }

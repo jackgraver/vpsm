@@ -103,6 +103,18 @@ show/hide system lines, `h` show/hide health checks, `esc` removes the search an
 `enter` shows one line in full (JSON pretty-printed), `g`/`G` top/bottom,
 `q` quit.
 
+**JSON lines are shown as a summary**, not raw: `2026-11-30T10:00:00.500Z
+request event=http.request method=GET route=/media/:id status=404 …`. Time and
+level come out of the object (the level is the badge); `msg` leads, then
+`event`/`method`/`route`/`status`/`latency_ms`/user/`err`, then the other keys
+in their original order; nested values stay compact JSON. `Entry.Text` keeps
+the original, and a search matches either form (`status=404` or
+`"status":404`). `enter` lays the line out as an aligned key table with
+arrays one item per row (`db_repeated`, `db_calls`). `-print` writes the
+summary with the level added (`time LEVEL msg k=v …`), which is the form to
+use from an agent or a pipeline; `-raw` prints the original JSON instead.
+Code: `internal/logline/fields.go`.
+
 **Live.** Stdin alone is read as it arrives, never to the end first, since
 `--follow` never ends. Lines are parsed and filtered as they come, only the
 new ones; the view follows while the cursor is on the newest line and

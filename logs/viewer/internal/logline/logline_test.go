@@ -310,3 +310,40 @@ func TestJournalSystemFlag(t *testing.T) {
 		t.Error("no sys means not System")
 	}
 }
+
+func TestJSONSummary(t *testing.T) {
+	cases := []struct{ name, raw, want string }{
+		{"leads with what matters", `{"time":"2026-11-30T10:00:00Z","level":"INFO","msg":"request","request_id":"r1","status":200,"route":"/x","event":"http.request"}`,
+			"request event=http.request route=/x status=200 request_id=r1"},
+		{"quotes ambiguous values", `{"msg":"hi there","sql":"SELECT * FROM t WHERE a = 1","empty":""}`,
+			`hi there sql="SELECT * FROM t WHERE a = 1" empty=""`},
+		{"nested compact", `{"msg":"x","calls":[{"n":1}]}`, `x calls=[{"n":1}]`},
+		{"no msg", `{"level":"info","a":1}`, "a=1"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := parseOne(t, c.raw).Summary; got != c.want {
+				t.Errorf("Summary = %q\nwant      %q", got, c.want)
+			}
+		})
+	}
+	for _, raw := range []string{"plain text", "{not json", "{}", "[1,2]"} {
+		if s := parseOne(t, raw).Summary; s != "" {
+			t.Errorf("%q got a summary %q", raw, s)
+		}
+	}
+}
+
+func TestSummaryUnderJournalWrapper(t *testing.T) {
+	msg := `{"level":"ERROR","msg":"boom","status":500}`
+	raw := `{"cursor":"c","t":1763287200000000,"src":"backend","msg":` + strconvQuote(msg) + `}`
+	e := parseOne(t, raw)
+	if e.Level != LevelError || e.Summary != "boom status=500" {
+		t.Errorf("level %v summary %q", e.Level, e.Summary)
+	}
+	if got := e.Printable(); !strings.HasSuffix(got, "ERROR boom status=500") {
+		t.Errorf("Printable = %q", got)
+	}
+}
+
+func strconvQuote(s string) string { return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"` }

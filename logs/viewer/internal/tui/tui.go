@@ -535,7 +535,7 @@ func (m *model) viewRow(e *logline.Entry, selected bool) string {
 		prefix += styleDim.Render(label+strings.Repeat(" ", m.labelW-runewidth.StringWidth(label))) + " "
 		used += m.labelW + 1
 	}
-	text := runewidth.Truncate(e.Text, max(0, m.width-used), "…")
+	text := runewidth.Truncate(e.Display(), max(0, m.width-used), "…")
 	base := lipgloss.NewStyle()
 	if selected {
 		base = base.Bold(true)
@@ -587,13 +587,62 @@ func (m *model) viewDetail() []string {
 	meta = append(meta, strings.Join(facts, styleDim.Render(" · ")), "")
 
 	var body []string
-	for _, line := range strings.Split(prettyJSON(e.Text), "\n") {
+	for _, line := range detailLines(e.Text) {
 		body = append(body, wrapHard(line, max(1, m.width))...)
 	}
 	rows := max(1, m.rows()-len(meta))
 	m.detailOffset = min(m.detailOffset, max(0, len(body)-rows))
 	end := min(len(body), m.detailOffset+rows)
 	return append(meta, body[m.detailOffset:end]...)
+}
+
+// detailLines lays a JSON line out as a table, one key per row with the
+// keys aligned, nested lists one item per row. Anything else is shown as
+// it is.
+func detailLines(text string) []string {
+	_, fields, ok := logline.Fields(text)
+	if !ok {
+		return strings.Split(prettyJSON(text), "\n")
+	}
+	w := 0
+	for _, f := range fields {
+		w = max(w, runewidth.StringWidth(f.Key))
+	}
+	var out []string
+	for _, f := range fields {
+		key := styleDim.Render(f.Key + strings.Repeat(" ", w-runewidth.StringWidth(f.Key)))
+		items := nestedItems(f)
+		if len(items) == 0 {
+			out = append(out, key+"  "+f.Value)
+			continue
+		}
+		out = append(out, key+"  "+items[0])
+		pad := strings.Repeat(" ", w+2)
+		for _, it := range items[1:] {
+			out = append(out, pad+it)
+		}
+	}
+	return out
+}
+
+// nestedItems renders an array as one "- item" per element and an object
+// as key=value pairs; nil for a plain value.
+func nestedItems(f logline.Field) []string {
+	if f.Nested == nil {
+		return nil
+	}
+	var arr []json.RawMessage
+	if json.Unmarshal(f.Nested, &arr) != nil {
+		return []string{logline.Inline(f.Nested)}
+	}
+	if len(arr) == 0 {
+		return []string{"(none)"}
+	}
+	items := make([]string, len(arr))
+	for i, raw := range arr {
+		items[i] = "- " + logline.Inline(raw)
+	}
+	return items
 }
 
 // prettyJSON indents s if it is a JSON object, and returns it unchanged

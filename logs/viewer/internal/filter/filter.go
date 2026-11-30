@@ -82,7 +82,9 @@ func (f Filter) match(e *logline.Entry, sensitive, sourceNamed bool) bool {
 	if f.Query == "" || sourceNamed {
 		return true
 	}
-	return f.contains(e.Text, sensitive)
+	// A JSON line is shown as a summary ("status=404"), so what is on screen
+	// is searchable as well as the raw text ("\"status\":404").
+	return f.contains(e.Text, sensitive) || e.Summary != "" && f.contains(e.Summary, sensitive)
 }
 
 // Span is a half-open byte range [Start, End) of a match within a string.
