@@ -1,3 +1,6 @@
+# git worktrees
+/.claude/worktrees/
+
 # mini-bot (Rust)
 /mini-bot/target
 /mini-bot/dist
