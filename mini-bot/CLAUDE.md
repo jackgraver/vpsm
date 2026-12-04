@@ -243,14 +243,14 @@ child, which is the one place the agent spawns a process. That and the
 
 ## Deploying
 
-Releases go through j-cicd (`.cicd.yaml` here): `j-cicd run vpsm-mini-bot`
-tests, builds the static musl binary from the Dockerfile's `artifact` stage
+Releases go through j-cicd (`.cicd.yaml` here, project `vpsm-mini-bot`; read
+`j-cicd guide` for how to deploy or roll back). A release tests, builds the static musl binary from the Dockerfile's `artifact` stage
 (`docker build --target artifact --output type=local,dest=dist .`), and
 sends it to `j-cicd-agent` on the VPS, which installs it at
 `/opt/vpsm/bin/mini-bot` (written beside the old one and renamed over it),
 restarts `mini-bot.service`, requires it to stay up on the same process for
 15s, and otherwise puts the previous binary back and restarts again.
-`j-cicd rollback vpsm-mini-bot` reverts the last release by hand. A plain
+A rollback reverts the last release by hand. A plain
 `cargo build --release` on the laptop would link glibc dynamically and run
 on the VPS only while its newest required symbol is no newer than the
 VPS's glibc, which is why the build goes through the musl stage.
