@@ -9,7 +9,6 @@
 //! # Layout
 //!
 //! ```text
-//! <dir>/host.json                 the host block, written at startup
 //! <dir>/latest                    "<seq>\t<sample with processes>"
 //! <dir>/<seq>.seg                 "<seq>\t<at_ms>\t<sample>" per line
 //! <dir>/<seq>.thin.seg            a segment that has been thinned
@@ -47,7 +46,7 @@
 //! so everything here is readable and replaceable by that group.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -56,7 +55,6 @@ use std::path::{Path, PathBuf};
 /// day's backlog is tens of files, not thousands.
 const SEGMENT_BYTES: u64 = 1024 * 1024;
 
-pub const HOST_FILE: &str = "host.json";
 const LATEST_FILE: &str = "latest";
 const CURSOR_FILE: &str = "cursor";
 const LOCK_FILE: &str = ".lock";
@@ -115,11 +113,6 @@ impl Writer {
             next_seq: last + 1,
             active: None,
         })
-    }
-
-    /// Record the host block that `export` sends with every report.
-    pub fn write_host(&self, host_json: &str) -> io::Result<()> {
-        replace(&self.dir.join(HOST_FILE), host_json.as_bytes())
     }
 
     /// Append one sample. `full_json` is the same sample with its process
@@ -336,13 +329,6 @@ fn parse_line(text: &str) -> Option<Line> {
         return None;
     }
     Some(Line { seq, at_ms, json: json.to_string() })
-}
-
-/// Read a small text file whole.
-pub fn read_file(path: &Path) -> io::Result<String> {
-    let mut text = String::new();
-    File::open(path)?.read_to_string(&mut text)?;
-    Ok(text)
 }
 
 /// Atomically replace `path`: readers see the old contents or the new, never

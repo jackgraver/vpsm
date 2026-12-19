@@ -9,11 +9,13 @@
 //! Stdout is one JSON object per line:
 //!
 //! ```text
-//! {"cursor":N,"report":{"host":{...},"samples":[...]}}   zero or more
-//! {"caught_up":true}                                      once the backlog is out
+//! {"cursor":N,"metrics":{"resourceMetrics":[...]}}   zero or more
+//! {"caught_up":true}                                  once the backlog is out
 //! ```
 //!
-//! `cursor` is the highest spool seq in that report. Stdin takes lines of
+//! `metrics` is an OTLP `ExportMetricsServiceRequest` in OTLP/JSON, built by
+//! joining the spooled samples, each already a list of `ResourceMetrics`
+//! (see `wire`). `cursor` is the highest spool seq in it. Stdin takes lines of
 //! `ack N` once the collector has *stored* everything up to N, and the spool
 //! deletes what that covers. Nothing is deleted on read: a connection that
 //! drops mid-transfer just means the next export sends it again, and the
@@ -35,9 +37,10 @@ use std::time::Duration;
 
 use crate::spool;
 
-/// Samples per report. The collector accepts up to 1024; staying well under
-/// keeps each of its transactions short and each line a few hundred KB.
-const BATCH: usize = 256;
+/// Samples per frame. The collector accepts up to 1024; staying well under
+/// keeps each of its transactions short and each line under a megabyte or
+/// so, OTLP/JSON being several KB a sample.
+const BATCH: usize = 64;
 
 /// How often a follower checks for new samples. A stat and occasionally a
 /// small read; well below anything the agent's own sampling costs.
@@ -55,7 +58,7 @@ pub fn run(dir: &Path, follow: bool) {
 }
 
 fn export(dir: &Path, follow: bool) -> io::Result<()> {
-    let host = spool::read_file(&dir.join(spool::HOST_FILE)).map_err(|error| {
+    std::fs::read_dir(dir).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!(
@@ -64,17 +67,16 @@ fn export(dir: &Path, follow: bool) -> io::Result<()> {
             ),
         )
     })?;
-    let host = host.trim().to_string();
     spool::set_shared_umask();
 
     let mut out = io::BufWriter::new(io::stdout().lock());
     let mut tail = Tail::new(dir.to_path_buf(), spool::read_cursor(dir)?);
 
-    let sent = tail.send_new(&host, &mut out)?;
+    let sent = tail.send_new(&mut out)?;
     if !sent {
         // Nothing new since the last pull. Send the latest reading anyway, as
         // a duplicate, so the collector's process snapshot is current.
-        tail.send_latest(&host, &mut out, true)?;
+        tail.send_latest(&mut out, true)?;
     }
     out.write_all(b"{\"caught_up\":true}\n")?;
     out.flush()?;
@@ -93,7 +95,7 @@ fn export(dir: &Path, follow: bool) -> io::Result<()> {
     });
     loop {
         thread::sleep(FOLLOW_POLL);
-        if tail.send_new(&host, &mut out)? {
+        if tail.send_new(&mut out)? {
             out.flush()?;
         }
     }
@@ -130,7 +132,7 @@ impl Tail {
 
     /// Send every sample past `self.sent`, then the latest reading if it is
     /// newer still. Returns whether anything went out.
-    fn send_new(&mut self, host: &str, out: &mut impl Write) -> io::Result<bool> {
+    fn send_new(&mut self, out: &mut impl Write) -> io::Result<bool> {
         let latest = spool::read_latest(&self.dir).ok();
         let mut any = false;
         let mut batch: Vec<spool::Line> = Vec::new();
@@ -161,13 +163,13 @@ impl Tail {
                 }
                 batch.push(line);
                 if batch.len() == BATCH {
-                    self.send_batch(host, &mut batch, latest.as_ref(), out)?;
+                    self.send_batch(&mut batch, latest.as_ref(), out)?;
                     any = true;
                 }
             }
         }
         if !batch.is_empty() {
-            self.send_batch(host, &mut batch, latest.as_ref(), out)?;
+            self.send_batch(&mut batch, latest.as_ref(), out)?;
             any = true;
         }
 
@@ -175,14 +177,13 @@ impl Tail {
         // ahead of the segments. Sending it now is what makes a follower's
         // view current; the spool line, when it lands, is then skipped.
         if latest.as_ref().is_some_and(|(seq, _)| *seq > self.sent) {
-            any |= self.send_latest(host, out, false)?;
+            any |= self.send_latest(out, false)?;
         }
         Ok(any)
     }
 
     fn send_batch(
         &mut self,
-        host: &str,
         batch: &mut Vec<spool::Line>,
         latest: Option<&(u64, String)>,
         out: &mut impl Write,
@@ -196,7 +197,7 @@ impl Tail {
                 _ => line.json.as_str(),
             })
             .collect();
-        write_report(out, host, cursor, &samples)?;
+        write_frame(out, cursor, &samples)?;
         self.sent = cursor;
         batch.clear();
         Ok(())
@@ -204,7 +205,7 @@ impl Tail {
 
     /// Send the latest reading on its own. `force` sends it even when it is
     /// not new, without moving the cursor past anything unsent.
-    fn send_latest(&mut self, host: &str, out: &mut impl Write, force: bool) -> io::Result<bool> {
+    fn send_latest(&mut self, out: &mut impl Write, force: bool) -> io::Result<bool> {
         let Ok((seq, full)) = spool::read_latest(&self.dir) else {
             return Ok(false);
         };
@@ -212,14 +213,14 @@ impl Tail {
             return Ok(false);
         }
         let cursor = seq.max(self.sent);
-        write_report(out, host, cursor, &[full.as_str()])?;
+        write_frame(out, cursor, &[full.as_str()])?;
         self.sent = cursor;
         Ok(true)
     }
 }
 
-fn write_report(out: &mut impl Write, host: &str, cursor: u64, samples: &[&str]) -> io::Result<()> {
-    write!(out, "{{\"cursor\":{cursor},\"report\":{{\"host\":{host},\"samples\":[")?;
+fn write_frame(out: &mut impl Write, cursor: u64, samples: &[&str]) -> io::Result<()> {
+    write!(out, "{{\"cursor\":{cursor},\"metrics\":{{\"resourceMetrics\":[")?;
     for (i, sample) in samples.iter().enumerate() {
         if i > 0 {
             out.write_all(b",")?;
@@ -256,18 +257,18 @@ mod tests {
 
         let mut tail = Tail::new(dir.clone(), spool::read_cursor(&dir).unwrap());
         let mut out = Vec::new();
-        assert!(tail.send_new("{\"id\":\"h\"}", &mut out).unwrap());
+        assert!(tail.send_new(&mut out).unwrap());
         assert_eq!(
             frames(out),
-            [r#"{"cursor":3,"report":{"host":{"id":"h"},"samples":[{"n":2},{"n":3,"processes":{}}]}}"#]
+            [r#"{"cursor":3,"metrics":{"resourceMetrics":[{"n":2},{"n":3,"processes":{}}]}}"#]
         );
 
         // A follower sees nothing until the daemon writes again.
         let mut out = Vec::new();
-        assert!(!tail.send_new("{}", &mut out).unwrap());
+        assert!(!tail.send_new(&mut out).unwrap());
         w.append(4, "{\"n\":4}", "{\"n\":4,\"processes\":{}}").unwrap();
-        assert!(tail.send_new("{}", &mut out).unwrap());
-        assert_eq!(frames(out), [r#"{"cursor":4,"report":{"host":{},"samples":[{"n":4,"processes":{}}]}}"#]);
+        assert!(tail.send_new(&mut out).unwrap());
+        assert_eq!(frames(out), [r#"{"cursor":4,"metrics":{"resourceMetrics":[{"n":4,"processes":{}}]}}"#]);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -281,19 +282,19 @@ mod tests {
 
         let mut tail = Tail::new(dir.clone(), 0);
         let mut out = Vec::new();
-        tail.send_new("{}", &mut out).unwrap();
+        tail.send_new(&mut out).unwrap();
         assert_eq!(
             frames(out),
             [
-                r#"{"cursor":1,"report":{"host":{},"samples":[{"n":1}]}}"#,
-                r#"{"cursor":2,"report":{"host":{},"samples":[{"n":2,"p":1}]}}"#,
+                r#"{"cursor":1,"metrics":{"resourceMetrics":[{"n":1}]}}"#,
+                r#"{"cursor":2,"metrics":{"resourceMetrics":[{"n":2,"p":1}]}}"#,
             ]
         );
 
         // Its spool line then lands and is not sent again.
         w.append(2, "{\"n\":2}", "{\"n\":2,\"p\":1}").unwrap();
         let mut out = Vec::new();
-        assert!(!tail.send_new("{}", &mut out).unwrap());
+        assert!(!tail.send_new(&mut out).unwrap());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -305,7 +306,7 @@ mod tests {
             w.append(i, "{}", "{}").unwrap();
         }
         let mut out = Vec::new();
-        Tail::new(dir.clone(), 0).send_new("{}", &mut out).unwrap();
+        Tail::new(dir.clone(), 0).send_new(&mut out).unwrap();
         let frames = frames(out);
         assert_eq!(frames.len(), 2);
         assert!(frames[0].starts_with(&format!("{{\"cursor\":{BATCH},")));
