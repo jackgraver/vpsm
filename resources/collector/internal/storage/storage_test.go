@@ -23,12 +23,13 @@ func testStore(t *testing.T) *Store {
 	return s
 }
 
-// ticksAt builds a tick counter `step` windows along from a fixed origin.
-// Each step advances the counters by exactly 1000 ticks, split so the
-// derived percentages come out at round numbers: 40% busy, 20% user,
+// ticksAt builds a CPU time counter `step` windows along from a fixed
+// origin. Each step advances the counters by exactly 1000 seconds, split so
+// the derived percentages come out at round numbers: 40% busy, 20% user,
 // 15% system, 10% iowait, 5% steal.
-func ticksAt(step uint64) protocol.CPUTicks {
-	return protocol.CPUTicks{
+func ticksAt(n uint64) protocol.CPUTime {
+	step := float64(n)
+	return protocol.CPUTime{
 		User:    1000 + 200*step,
 		Nice:    0,
 		System:  200 + 100*step,
@@ -47,7 +48,7 @@ func sample(step uint64) protocol.Sample {
 		At:          base.Add(time.Duration(step) * 10 * time.Second),
 		ElapsedSecs: 10,
 		UptimeSecs:  1000 + step*10,
-		CPU:         protocol.CPU{Ticks: ticksAt(step), Load1: 1.5, Load5: 1.2, Load15: 1.0},
+		CPU:         protocol.CPU{Time: ticksAt(step), Load1: 1.5, Load5: 1.2, Load15: 1.0},
 		Memory: protocol.Memory{
 			TotalBytes: 8 << 30, UsedBytes: 4 << 30, AvailableBytes: 4 << 30,
 			SwapTotalBytes: 2 << 30, SwapUsedBytes: 1 << 28,
@@ -239,7 +240,7 @@ func TestRebootSuppressesEverythingDerived(t *testing.T) {
 	// Uptime drops and every kernel counter restarts: the host rebooted,
 	// so no diff across this boundary means anything.
 	r.Samples[1].UptimeSecs = 12
-	r.Samples[1].CPU.Ticks = protocol.CPUTicks{User: 10, Idle: 90}
+	r.Samples[1].CPU.Time = protocol.CPUTime{User: 10, Idle: 90}
 	r.Samples[1].Net[0].RxBytes = 4_000
 	r.Samples[1].Net[0].TxBytes = 1_000
 	save(t, s, r)

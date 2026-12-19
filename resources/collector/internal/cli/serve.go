@@ -56,7 +56,7 @@ func Serve(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 	log.Info("collector listening",
 		slog.String("addr", listener.Addr().String()),
 		slog.String("db", cfg.DBPath),
-		slog.String("ingest", protocol.ReportsPath),
+		slog.String("ingest", protocol.MetricsPath),
 		slog.String("retention", retentionLabel(cfg.Retention)))
 	if cfg.Token == "" {
 		log.Warn("serving without authentication: anyone who can reach this port can submit or read metrics")

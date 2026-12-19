@@ -1,34 +1,33 @@
-// Package protocol defines the wire format between mini-bot agents and the
-// collector. It is the contract both ends compile against: a change here is a
-// change to the protocol, and the mini-bot side must be updated to match.
+// Package protocol is the contract between mini-bot agents and the
+// collector, and the collector's model of what they report.
 //
-// # Transport
+// # Wire format: OpenTelemetry
 //
-// Agents POST JSON to the collector over HTTP:
+// Agents send OpenTelemetry metrics: an OTLP ExportMetricsServiceRequest,
+// with metric and attribute names from the OpenTelemetry semantic
+// conventions (otlp.go lists every name, and the agent's side is
+// mini-bot/src/wire.rs). The host is one resource, keyed by host.id; each
+// of its top processes is a resource of its own, carrying host.id too.
 //
-//	POST /v1/reports
+// It arrives two ways, decoded the same: inside pull frames from `mini-bot
+// export` (pull.go), or over OTLP/HTTP, which any OpenTelemetry exporter
+// speaks:
+//
+//	POST /v1/metrics
 //	Authorization: Bearer <token>
-//	Content-Type: application/json
+//	Content-Type: application/json | application/x-protobuf
 //	Content-Encoding: gzip        (optional)
 //
-// JSON over HTTP is deliberate at this stage: it is debuggable with curl,
-// needs no schema compiler or extra dependency on either end, and the agent
-// side is a few lines of hand-rolled request building. The envelope leaves
-// room to move to a compact binary encoding later without reshaping the data.
-//
-// # Shape
-//
-// One Report carries the identity of a single host plus one or more Samples.
-// Batching is the point: an agent that cannot reach the collector buffers
-// its samples and flushes them on the next successful call, so a short
-// outage leaves a gap in delivery but not in data.
+// Decode turns a request into Reports, one per host with a Sample per
+// timestamp. Everything past that point (validation, storage, the views)
+// works on those types, not on OTLP.
 //
 // # Counters, not rates
 //
 // Where the kernel exposes a cumulative counter, the agent forwards the
-// counter and the collector derives the rate by diffing consecutive samples.
-// CPU time, network bytes and packets, errors and drops all travel as raw
-// totals.
+// counter (a cumulative OTLP Sum, starting at boot) and the collector
+// derives the rate by diffing consecutive samples. CPU time, network bytes
+// and packets, errors and drops all travel as raw totals.
 //
 // The reason is that the collector is the only end that can see across a gap
 // in delivery. If a report is lost, diffing counters costs one interval of
@@ -39,8 +38,8 @@
 // The exception is anything whose identity does not survive between samples.
 // Per-process figures are rates computed by the agent, because PIDs are
 // reused and short-lived processes appear and vanish within one interval, so
-// there is frequently no previous value to diff against. ElapsedSecs travels
-// alongside so those rates can be interpreted.
+// there is frequently no previous value to diff against. They travel as
+// gauges whose start time marks the window they cover (ElapsedSecs).
 //
 // # Idempotency
 //
@@ -56,11 +55,11 @@ import (
 	"time"
 )
 
-// Version is the protocol version, matching the URL prefix agents post to.
+// Version is the URL prefix of the collector's HTTP API.
 const Version = "v1"
 
-// ReportsPath is the endpoint agents send reports to.
-const ReportsPath = "/" + Version + "/reports"
+// MetricsPath is the OTLP/HTTP metrics endpoint, at OTLP's standard path.
+const MetricsPath = "/" + Version + "/metrics"
 
 // MaxSamplesPerReport caps how many samples one report may carry, so a
 // misbehaving or malicious agent cannot push an unbounded batch. At a 5s
@@ -80,8 +79,8 @@ const MaxHostIDLen = 128
 // to 256; this is the collector refusing to be the one that stores more.
 const MaxCommandLen = 512
 
-// Report is the body of a POST to ReportsPath: who is reporting, and the
-// readings they have for us.
+// Report is one host's readings, as Decode files them: who is reporting,
+// and what they have for us.
 type Report struct {
 	Host    Host     `json:"host"`
 	Samples []Sample `json:"samples"`
@@ -146,16 +145,16 @@ type Sample struct {
 
 // CPU is processor time and load at sample time.
 type CPU struct {
-	// Ticks are cumulative since boot, straight from /proc/stat. Percentages
-	// are ratios of deltas, so the collector never needs to know USER_HZ.
-	Ticks CPUTicks `json:"ticks"`
+	// Time is cumulative since boot, in seconds (system.cpu.time).
+	// Percentages are ratios of deltas.
+	Time CPUTime `json:"time"`
 
 	Load1  float64 `json:"load1,omitempty"`
 	Load5  float64 `json:"load5,omitempty"`
 	Load15 float64 `json:"load15,omitempty"`
 }
 
-// CPUTicks is cumulative CPU time by state, aggregated across all CPUs.
+// CPUTime is cumulative CPU seconds by mode, aggregated across all CPUs.
 //
 // The split is carried rather than flattened to one "busy" figure because
 // two of these fields answer questions nothing else can. Steal is time the
@@ -164,25 +163,25 @@ type CPU struct {
 // it is often the only evidence that a host is oversold. Iowait is the CPU
 // idle because every runnable task is blocked on disk: counted as busy it
 // makes a disk-bound box look CPU-bound and points at the wrong fix.
-type CPUTicks struct {
-	User    uint64 `json:"user"`
-	Nice    uint64 `json:"nice"`
-	System  uint64 `json:"system"`
-	Idle    uint64 `json:"idle"`
-	Iowait  uint64 `json:"iowait"`
-	IRQ     uint64 `json:"irq"`
-	SoftIRQ uint64 `json:"softirq"`
-	Steal   uint64 `json:"steal"`
+type CPUTime struct {
+	User    float64 `json:"user"`
+	Nice    float64 `json:"nice"`
+	System  float64 `json:"system"`
+	Idle    float64 `json:"idle"`
+	Iowait  float64 `json:"iowait"`
+	IRQ     float64 `json:"irq"`
+	SoftIRQ float64 `json:"softirq"`
+	Steal   float64 `json:"steal"`
 }
 
-// Total is every tick in the sample, the denominator for each percentage.
-func (t CPUTicks) Total() uint64 {
+// Total is all CPU time in the sample, the denominator for each percentage.
+func (t CPUTime) Total() float64 {
 	return t.User + t.Nice + t.System + t.Idle + t.Iowait + t.IRQ + t.SoftIRQ + t.Steal
 }
 
 // Busy is time neither idle nor waiting on I/O. Iowait is excluded
 // deliberately; see the type comment.
-func (t CPUTicks) Busy() uint64 { return t.Total() - t.Idle - t.Iowait }
+func (t CPUTime) Busy() float64 { return t.Total() - t.Idle - t.Iowait }
 
 // Memory is RAM and swap usage at sample time, in bytes. These are gauges,
 // not counters: there is nothing to diff.
@@ -305,9 +304,7 @@ type ProcessIO struct {
 	WriteBytesPerSec float64 `json:"write_bytes_per_sec"`
 }
 
-// Response is what the collector returns from a successful POST, telling the
-// agent how much of its batch was new. An agent can drop its whole buffer
-// once Accepted+Duplicate covers what it sent.
+// Response is how much of a stored batch was new.
 type Response struct {
 	Accepted  int `json:"accepted"`
 	Duplicate int `json:"duplicate"`
@@ -361,8 +358,8 @@ func (s *Sample) Validate() error {
 		return errors.New("procs_running or procs_blocked is negative")
 	}
 
-	// CPU ticks are unbounded counters; there is no range to check. A
-	// sample with no ticks at all is accepted: the collector renders a
+	// CPU time is an unbounded counter; there is no range to check. A
+	// sample with no CPU time at all is accepted: the collector renders a
 	// percentage it cannot derive as unknown rather than rejecting the
 	// whole reading.
 

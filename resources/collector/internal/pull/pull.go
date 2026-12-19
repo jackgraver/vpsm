@@ -220,8 +220,8 @@ func receive(
 			return fmt.Errorf("agent sent something that is not a pull frame (%.80q): %w", line, err)
 		}
 
-		if frame.Report != nil {
-			if err := storeReport(ctx, store, o, frame.Report, res); err != nil {
+		if len(frame.Metrics) > 0 {
+			if err := storeFrame(ctx, store, o, frame.Metrics, res); err != nil {
 				return err
 			}
 			// Only now, with it committed, may the agent forget it.
@@ -247,6 +247,30 @@ func receive(
 			}
 		}
 	}
+}
+
+// storeFrame decodes one frame's OTLP request and stores every host in it.
+// What cannot be decoded or filed is counted as rejected and acked past
+// like any other invalid sample: an agent from before or after a protocol
+// change must not wedge its own spool.
+func storeFrame(ctx context.Context, store Ingester, o Options, raw []byte, res *Result) error {
+	req, err := protocol.ParseRequest(raw, "application/json")
+	if err != nil {
+		res.Rejected++
+		o.Log.WarnContext(ctx, "discarded a frame that is not OTLP metrics", slog.Any("err", err))
+		return nil
+	}
+	reports, dropped := protocol.Decode(req)
+	if dropped > 0 {
+		res.Rejected += dropped
+		o.Log.WarnContext(ctx, "discarded resources with no host.id or process.pid", slog.Int("count", dropped))
+	}
+	for i := range reports {
+		if err := storeReport(ctx, store, o, &reports[i], res); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // storeReport validates sample by sample, so one bad reading costs itself

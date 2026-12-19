@@ -2,7 +2,11 @@ module vpsm-collector
 
 go 1.25.13
 
-require modernc.org/sqlite v1.57.0
+require (
+	go.opentelemetry.io/proto/otlp v1.11.0
+	google.golang.org/protobuf v1.36.12
+	modernc.org/sqlite v1.57.0
+)
 
 require (
 	github.com/dustin/go-humanize v1.0.1 // indirect

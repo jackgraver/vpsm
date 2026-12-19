@@ -83,10 +83,10 @@ type Snapshot struct {
 	Filesystems []Filesystem `json:"filesystems,omitempty"`
 	Net         []Iface      `json:"net,omitempty"`
 
-	// Ticks are the raw counters this snapshot's percentages were derived
-	// from. They stay out of the JSON: derivation happens before anything
-	// crosses the wire, so a remote reader has no use for them.
-	Ticks protocol.CPUTicks `json:"-"`
+	// CPUTime is the raw counter this snapshot's percentages were derived
+	// from. It stays out of the JSON: derivation happens before anything
+	// crosses the wire, so a remote reader has no use for it.
+	CPUTime protocol.CPUTime `json:"-"`
 }
 
 // CPUUsage is CPU time as percentages, derived by diffing tick counters

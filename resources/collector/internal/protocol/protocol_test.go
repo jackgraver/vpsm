@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +12,7 @@ func validSample() Sample {
 		ElapsedSecs: 5,
 		UptimeSecs:  1000,
 		CPU: CPU{
-			Ticks: CPUTicks{User: 1000, System: 200, Idle: 8000, Iowait: 500, Steal: 100},
+			Time:  CPUTime{User: 1000, System: 200, Idle: 8000, Iowait: 500, Steal: 100},
 			Load1: 1.5,
 		},
 		Memory: Memory{TotalBytes: 100, UsedBytes: 50, AvailableBytes: 50},
@@ -102,35 +101,35 @@ func TestValidateRejectsBadSamples(t *testing.T) {
 	}
 }
 
-// TestCPUTicksAreNotRangeChecked guards the decision to carry counters: a
-// tick total is unbounded and means nothing on its own, so there is no
+// TestCPUTimeIsNotRangeChecked guards the decision to carry counters: a
+// CPU time total is unbounded and means nothing on its own, so there is no
 // range to validate and no reason to reject a sample for its value.
-func TestCPUTicksAreNotRangeChecked(t *testing.T) {
+func TestCPUTimeIsNotRangeChecked(t *testing.T) {
 	s := validSample()
-	s.CPU.Ticks = CPUTicks{User: 1 << 62, Idle: 1 << 62}
+	s.CPU.Time = CPUTime{User: 1 << 62, Idle: 1 << 62}
 	r := Report{Host: Host{ID: "a"}, Samples: []Sample{s}}
 	if err := r.Validate(); err != nil {
-		t.Errorf("Validate rejected large tick counters: %v", err)
+		t.Errorf("Validate rejected large CPU counters: %v", err)
 	}
 
-	// A sample with no ticks at all is also fine: the collector renders a
+	// A sample with no CPU time at all is also fine: the collector renders a
 	// percentage it cannot derive as unknown rather than refusing the data.
-	s.CPU.Ticks = CPUTicks{}
+	s.CPU.Time = CPUTime{}
 	r = Report{Host: Host{ID: "a"}, Samples: []Sample{s}}
 	if err := r.Validate(); err != nil {
-		t.Errorf("Validate rejected a sample with no ticks: %v", err)
+		t.Errorf("Validate rejected a sample with no CPU time: %v", err)
 	}
 }
 
-func TestCPUTicksArithmetic(t *testing.T) {
-	ticks := CPUTicks{User: 100, Nice: 10, System: 50, Idle: 700, Iowait: 100, IRQ: 20, SoftIRQ: 10, Steal: 10}
-	if got, want := ticks.Total(), uint64(1000); got != want {
-		t.Errorf("Total = %d, want %d", got, want)
+func TestCPUTimeArithmetic(t *testing.T) {
+	cpu := CPUTime{User: 100, Nice: 10, System: 50, Idle: 700, Iowait: 100, IRQ: 20, SoftIRQ: 10, Steal: 10}
+	if got, want := cpu.Total(), 1000.0; got != want {
+		t.Errorf("Total = %g, want %g", got, want)
 	}
 	// Busy excludes iowait deliberately, so a disk-bound box does not read
 	// as CPU-bound.
-	if got, want := ticks.Busy(), uint64(200); got != want {
-		t.Errorf("Busy = %d, want %d", got, want)
+	if got, want := cpu.Busy(), 200.0; got != want {
+		t.Errorf("Busy = %g, want %g", got, want)
 	}
 }
 
@@ -204,92 +203,5 @@ func TestValidateRejectsOversizedBatch(t *testing.T) {
 	}
 	if err := r.Validate(); err == nil {
 		t.Fatal("Validate accepted an oversized batch")
-	}
-}
-
-// TestWireFormatIsStable guards the field names on the wire. Renaming one is
-// a protocol change that breaks every deployed mini-bot, so it should take a
-// deliberate test update rather than slipping through a refactor.
-func TestWireFormatIsStable(t *testing.T) {
-	s := validSample()
-	user := "www-data"
-	s.Processes = &Processes{
-		Total: 1,
-		Top: []Process{{
-			PID: 1, Name: "nginx", User: &user, CPUPct: 1, RSSBytes: 2,
-			IO: &ProcessIO{ReadBytesPerSec: 1},
-		}},
-	}
-	raw, err := json.Marshal(Report{Host: Host{ID: "web-01", Cores: 4}, Samples: []Sample{s}})
-	if err != nil {
-		t.Fatalf("Marshal: %v", err)
-	}
-
-	for _, want := range []string{
-		`"host"`, `"id"`, `"cores"`, `"samples"`, `"at"`, `"elapsed_secs"`, `"uptime_secs"`,
-		`"cpu"`, `"ticks"`, `"user"`, `"system"`, `"idle"`, `"iowait"`, `"steal"`,
-		`"memory"`, `"total_bytes"`, `"used_bytes"`, `"available_bytes"`,
-		`"filesystems"`, `"mount_point"`, `"fs_type"`, `"inodes_total"`, `"inodes_used"`,
-		`"net"`, `"iface"`, `"rx_bytes"`, `"tx_bytes"`, `"rx_errors"`,
-		`"processes"`, `"top"`, `"pid"`, `"cpu_pct"`, `"rss_bytes"`, `"io"`, `"read_bytes_per_sec"`,
-	} {
-		if !strings.Contains(string(raw), want) {
-			t.Errorf("wire format missing %s:\n%s", want, raw)
-		}
-	}
-}
-
-// TestNullsSurviveTheWire protects the distinction the agent was explicit
-// about: a null user or null io means "could not measure", and must not
-// round-trip into a zero.
-func TestNullsSurviveTheWire(t *testing.T) {
-	body := `{"host":{"id":"web-01"},"samples":[{
-		"at":"2026-11-14T12:00:00Z",
-		"processes":{"total":2,"top":[
-			{"pid":1,"name":"a","user":"root","io":{"read_bytes_per_sec":5,"write_bytes_per_sec":6}},
-			{"pid":2,"name":"b"}
-		]}
-	}]}`
-
-	var r Report
-	if err := json.Unmarshal([]byte(body), &r); err != nil {
-		t.Fatalf("Unmarshal: %v", err)
-	}
-	top := r.Samples[0].Processes.Top
-	if top[0].User == nil || *top[0].User != "root" {
-		t.Errorf("User = %v, want root", top[0].User)
-	}
-	if top[0].IO == nil || top[0].IO.ReadBytesPerSec != 5 {
-		t.Errorf("IO = %+v", top[0].IO)
-	}
-	if top[1].User != nil {
-		t.Errorf("absent user decoded to %q, want nil", *top[1].User)
-	}
-	if top[1].IO != nil {
-		t.Errorf("absent io decoded to %+v, want nil", top[1].IO)
-	}
-}
-
-// TestUnknownFieldsAreIgnored keeps a newer agent compatible with an older
-// collector: extra fields must not fail the whole report.
-func TestUnknownFieldsAreIgnored(t *testing.T) {
-	body := `{"host":{"id":"web-01","future_field":"x"},
-		"samples":[{"at":"2026-11-14T12:00:00Z","cpu":{"ticks":{"user":1}},"gpu":{"pct":50}}]}`
-
-	var r Report
-	if err := json.Unmarshal([]byte(body), &r); err != nil {
-		t.Fatalf("Unmarshal: %v", err)
-	}
-	if err := r.Validate(); err != nil {
-		t.Errorf("Validate: %v", err)
-	}
-	if r.Host.ID != "web-01" || len(r.Samples) != 1 {
-		t.Errorf("decoded = %+v", r)
-	}
-}
-
-func TestReportsPath(t *testing.T) {
-	if ReportsPath != "/v1/reports" {
-		t.Errorf("ReportsPath = %q, want /v1/reports", ReportsPath)
 	}
 }

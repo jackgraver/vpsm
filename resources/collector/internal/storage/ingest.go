@@ -118,7 +118,7 @@ func (s *Store) SaveReport(ctx context.Context, r *protocol.Report, receivedAt t
 
 	for i := range r.Samples {
 		smp := &r.Samples[i]
-		t := smp.CPU.Ticks
+		t := smp.CPU.Time
 
 		res, err := sampleStmt.ExecContext(ctx,
 			h.ID, msOf(smp.At), msOf(receivedAt), smp.UptimeSecs, smp.ElapsedSecs,

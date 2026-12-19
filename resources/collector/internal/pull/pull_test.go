@@ -38,17 +38,18 @@ func sample(at time.Time) protocol.Sample {
 	return protocol.Sample{
 		At:         at,
 		UptimeSecs: 1000,
-		CPU:        protocol.CPU{Ticks: protocol.CPUTicks{User: 10, Idle: 90}},
+		CPU:        protocol.CPU{Time: protocol.CPUTime{User: 10, Idle: 90}},
 		Memory:     protocol.Memory{TotalBytes: 100, UsedBytes: 40},
 	}
 }
 
 func frame(t *testing.T, cursor uint64, samples ...protocol.Sample) string {
 	t.Helper()
-	b, err := json.Marshal(protocol.PullFrame{
-		Cursor: cursor,
-		Report: &protocol.Report{Host: protocol.Host{ID: "web-01"}, Samples: samples},
-	})
+	metrics, err := protocol.MarshalJSON(protocol.Encode(&protocol.Report{Host: protocol.Host{ID: "web-01"}, Samples: samples}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(protocol.PullFrame{Cursor: cursor, Metrics: metrics})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +105,8 @@ func TestBacklogIsStoredThenAcked(t *testing.T) {
 }
 
 func TestInvalidSamplesCostOnlyThemselves(t *testing.T) {
-	bad := sample(now)
+	// Its own timestamp: points sharing one are the same sample in OTLP.
+	bad := sample(now.Add(-2 * time.Second))
 	bad.Memory.UsedBytes = 500 // more than total
 	future := sample(now.Add(48 * time.Hour))
 
@@ -118,6 +120,24 @@ func TestInvalidSamplesCostOnlyThemselves(t *testing.T) {
 	}
 	// Discarded, not held: retrying them would only block what follows.
 	if got := acks(); got != "ack 4\n" {
+		t.Fatalf("acks = %q", got)
+	}
+}
+
+// TestFramesFromAnotherProtocolAreAckedPast covers an agent whose spool
+// still holds samples in a format this collector does not speak: they are
+// counted as rejected and acked, so they cannot wedge the spool.
+func TestFramesFromAnotherProtocolAreAckedPast(t *testing.T) {
+	old := `{"cursor":1,"metrics":{"resourceMetrics":[{"at":"2026-11-14T12:00:00Z","cpu":{"ticks":{"user":1}}}]}}`
+	cmd, acks := fakeAgent(t, old, frame(t, 2, sample(now)), caughtUp)
+	res, err := run(t, openStore(t), cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Accepted != 1 || res.Rejected != 1 {
+		t.Fatalf("result = %+v", res)
+	}
+	if got := acks(); got != "ack 1\nack 2\n" {
 		t.Fatalf("acks = %q", got)
 	}
 }

@@ -25,7 +25,7 @@ import (
 // SchemaVersion is written to PRAGMA user_version. Bump it whenever the
 // shape below changes incompatibly; Open refuses to touch a file written by
 // a different version rather than failing later on a missing column.
-const SchemaVersion = 3
+const SchemaVersion = 4
 
 // schema is applied on every Open. Every statement is idempotent.
 //
@@ -60,14 +60,14 @@ CREATE TABLE IF NOT EXISTS samples (
 	procs_blocked       INTEGER NOT NULL DEFAULT 0,
 
 	-- Cumulative CPU time by state, straight from /proc/stat.
-	cpu_user            INTEGER NOT NULL DEFAULT 0,
-	cpu_nice            INTEGER NOT NULL DEFAULT 0,
-	cpu_system          INTEGER NOT NULL DEFAULT 0,
-	cpu_idle            INTEGER NOT NULL DEFAULT 0,
-	cpu_iowait          INTEGER NOT NULL DEFAULT 0,
-	cpu_irq             INTEGER NOT NULL DEFAULT 0,
-	cpu_softirq         INTEGER NOT NULL DEFAULT 0,
-	cpu_steal           INTEGER NOT NULL DEFAULT 0,
+	cpu_user            REAL    NOT NULL DEFAULT 0,
+	cpu_nice            REAL    NOT NULL DEFAULT 0,
+	cpu_system          REAL    NOT NULL DEFAULT 0,
+	cpu_idle            REAL    NOT NULL DEFAULT 0,
+	cpu_iowait          REAL    NOT NULL DEFAULT 0,
+	cpu_irq             REAL    NOT NULL DEFAULT 0,
+	cpu_softirq         REAL    NOT NULL DEFAULT 0,
+	cpu_steal           REAL    NOT NULL DEFAULT 0,
 
 	load1               REAL    NOT NULL DEFAULT 0,
 	load5               REAL    NOT NULL DEFAULT 0,
