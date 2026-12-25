@@ -13,6 +13,15 @@ import (
 	"vpsm-logs/internal/filter"
 )
 
+func run(args []string, stdin *os.File, stdout, stderr io.Writer) error {
+	app, err := newApp(stdin)
+	if err != nil {
+		return err
+	}
+	app.Stdout, app.Stderr = stdout, stderr
+	return app.Dispatch(args)
+}
+
 // Tests run with stdout captured, so run takes the print path: the same
 // flags filter the same way outside the viewer.
 

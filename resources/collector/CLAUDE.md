@@ -26,12 +26,18 @@ collector over HTTP with `-remote <url> -token <tok>`. Both satisfy the same
 `internal/api.TestClientMatchesStorage` is the contract test that keeps the
 two readings identical.
 
+Settings resolve flag, then environment (`VPSM_*`), then default. Exit status:
+0 success, 1 failure, 2 a bad command line, 3 a bad environment variable, 130
+or 143 when Ctrl-C or SIGTERM cut a command short. `serve`, `watch` and
+`pull -follow` run until stopped, so for them that is 0.
+
 ## Layout
 
 - `main.go` — fixed entry point: a doc comment describing the app, then
   `func main() { startup.Run() }`. Don't add logic here.
-- `internal/startup/startup.go` — `startup.Run()` parses the command line
-  and wires each subcommand up.
+- `internal/startup` — `app.go` declares every command, flag and environment
+  variable for [j-cli](https://github.com/jackgraver/j-cli), which parses
+  them; `startup.go` runs each command.
 - `internal/protocol` — the mini-bot↔collector wire format. This is the
   shared contract; changing it means changing the agent too. Start here.
 - `internal/storage` — SQLite: schema, ingest, reads (where counters become
@@ -48,7 +54,7 @@ two readings identical.
   text; colour and width are passed in, not discovered.
 - `internal/cli` — the command implementations, including pull fan-out
   and the reconnecting follow sessions behind `watch -pull`.
-- `internal/config` — settings, resolved flag > environment > default.
+- `internal/config` — defaults, and the checks on `serve`'s settings.
 
 ## Decisions worth not re-litigating
 
@@ -120,9 +126,9 @@ when stdout is not a terminal, and when `NO_COLOR` is set.
 
 ## Toolchain
 
-Go 1.25, module `vpsm-collector`. One direct dependency
-(`modernc.org/sqlite`); everything else is stdlib, and worth keeping that
-way. `go test ./...` covers storage, protocol validation, the API, the
+Go 1.25, module `vpsm-collector`. Two direct dependencies
+(`modernc.org/sqlite` and `j-cli`); everything else is stdlib, and worth
+keeping that way. `go test ./...` covers storage, protocol validation, the API, the
 client/storage contract, and the renderers.
 
 `Dockerfile` builds the server as a container image — `CGO_ENABLED=0`, which

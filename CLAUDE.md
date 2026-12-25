@@ -28,6 +28,9 @@ shared repo is not a sign they ship together.
 
 ## Conventions
 
+- The Go command lines are declared with `github.com/jackgraver/j-cli`, in each
+  app's `internal/startup/app.go`. Something it lacks is added there and
+  tagged, not worked around here or left as a `replace` in `go.mod`.
 - Each app's `main`/`main.rs`/`main.go` is kept to just a doc comment plus a
   call into that app's startup routine — see the per-app CLAUDE.md for the
   exact shape. Real logic (config, loops, servers) lives in dedicated
