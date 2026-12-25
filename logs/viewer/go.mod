@@ -5,6 +5,7 @@ go 1.25
 require (
 	github.com/charmbracelet/bubbletea v1.3.10
 	github.com/charmbracelet/lipgloss v1.1.0
+	github.com/jackgraver/j-cli v0.2.0
 	github.com/mattn/go-runewidth v0.0.16
 )
 

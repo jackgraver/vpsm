@@ -1,15 +1,16 @@
-// Package startup parses the command line, loads the logs, and hands them
+// Package startup declares the command line, loads the logs, and hands them
 // to the interactive viewer — or, when output is not a terminal, prints
 // the matching lines so the same filters work in a pipeline.
 package startup
 
 import (
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
 	"sync/atomic"
+
+	cli "github.com/jackgraver/j-cli"
 
 	"vpsm-logs/internal/filter"
 	"vpsm-logs/internal/load"
@@ -22,84 +23,37 @@ const Version = "0.1.0"
 
 // Run executes the command line and exits the process.
 func Run() {
-	err := run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
-	switch {
-	case err == nil:
-	case errors.Is(err, flag.ErrHelp):
-	default:
+	app, err := newApp(os.Stdin)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "vpsm-logs: %v\n", err)
 		os.Exit(1)
 	}
+	app.Main()
 }
 
-func run(args []string, stdin *os.File, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("vpsm-logs", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	query := fs.String("q", "", "start with this search (smart-case substring)")
-	level := fs.String("level", "", "start with this minimum level: debug, info, warn, error")
-	raw := fs.Bool("raw", false, "with -print: print JSON lines as they are, not as \"time LEVEL msg key=value ...\"")
-	print := fs.Bool("print", false, "print matching lines instead of opening the viewer (default when stdout is not a terminal)")
-	health := fs.Bool("health", false, "include health checks and local probes (hidden by default; h toggles them in the viewer)")
-	system := fs.Bool("system", false, "include the operating system's own lines from a VPS journal: kernel, logins, systemd, sshd (hidden by default; s toggles them in the viewer)")
-	host := fs.String("ssh", "", "read the logs of this host, by running `mini-bot logs` on it over ssh")
-	since := fs.String("since", "-1h", "with -ssh: how far back to start (anything journalctl --since takes)")
-	follow := fs.Bool("follow", true, "with -ssh: keep streaming new lines (in -print mode only when given)")
-	var sources []string
-	fs.Func("source", "with -ssh: only this service, container or unit (repeatable)", func(v string) error {
-		sources = append(sources, v)
-		return nil
-	})
-	fs.Usage = func() {
-		fmt.Fprint(stderr, `usage: vpsm-logs [flags] [path ...]
-
-Browse and search log files of any format. Paths may be files (plain or
-gzip), or directories, whose files are read in rotation order. Several
-sources are interleaved by timestamp. With no path, or a path of "-",
-logs are read from stdin:
-
-    vpsm-logs /var/log/nginx
-    vpsm-logs -level warn app.log app.log.1.gz
-    docker logs web 2>&1 | vpsm-logs
-    vpsm-logs -print -level error -q timeout app.log
-    vpsm-logs -ssh st-vps                       last hour of a VPS, then live
-    vpsm-logs -ssh st-vps -since -6h -source backend
-
-Stdin is read as it arrives, so a following pipe keeps the viewer live.
-Prefer -ssh to piping from ssh: piped, ssh also reads the keyboard and
-swallows keys meant for the viewer (or use ssh -n).
-
-Flags:
-`)
-		fs.PrintDefaults()
-	}
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-
-	f := filter.Filter{Query: *query, ShowNoise: *health, ShowSystem: *system}
-	if *level != "" {
-		f.MinLevel = logline.ParseLevel(*level)
+func view(c *cli.Call, o *options, stdin *os.File, help func() string) error {
+	f := filter.Filter{Query: o.Query, ShowNoise: o.Health, ShowSystem: o.System}
+	if o.Level != "" {
+		f.MinLevel = logline.ParseLevel(o.Level)
 		if f.MinLevel == logline.LevelUnknown {
-			return fmt.Errorf("unknown level %q (want debug, info, warn or error)", *level)
+			return fmt.Errorf("unknown level %q (want debug, info, warn or error)", o.Level)
 		}
 	}
 
-	out, isFile := stdout.(*os.File)
-	printing := *print || !isFile || !isTerminal(out)
+	out, isFile := c.Stdout.(*os.File)
+	printing := o.Print || !isFile || !isTerminal(out)
 
-	if *host != "" {
-		if fs.NArg() > 0 {
+	if o.Host != "" {
+		if len(c.Args) > 0 {
 			return errors.New("-ssh reads the host's journal; it takes no paths")
 		}
-		followSet := false
-		fs.Visit(func(fl *flag.Flag) { followSet = followSet || fl.Name == "follow" })
-		return viewRemote(*host, remoteArgs(*since, sources, *follow && (!printing || followSet)), printing, *raw, f, stdout, stderr)
+		return viewRemote(o.Host, remoteArgs(o.Since, o.Sources, o.Follow && (!printing || c.IsSet("follow"))), printing, o.Raw, f, c.Stdout, c.Stderr)
 	}
 
-	paths := fs.Args()
+	paths := c.Args
 	if len(paths) == 0 {
 		if isTerminal(stdin) {
-			fs.Usage()
+			fmt.Fprint(c.Stderr, help())
 			return errors.New("no log paths given and nothing piped on stdin")
 		}
 		paths = []string{load.StdinName}
@@ -112,7 +66,7 @@ Flags:
 	// be `mini-bot logs --follow`, which never ends.
 	if len(paths) == 1 && readsStdin {
 		if printing {
-			return printLive(stdin, stdout, f, *raw)
+			return printLive(stdin, c.Stdout, f, o.Raw)
 		}
 		return tui.Run(tui.Options{
 			Set: &load.Set{}, Filter: f, Version: Version, TTYInput: true,
@@ -125,7 +79,7 @@ Flags:
 		return err
 	}
 	if printing {
-		return printMatches(stdout, set, f, *raw)
+		return printMatches(c.Stdout, set, f, o.Raw)
 	}
 	return tui.Run(tui.Options{Set: set, Filter: f, Version: Version, TTYInput: readsStdin})
 }

@@ -2,7 +2,10 @@ module vpsm-collector
 
 go 1.25.13
 
-require modernc.org/sqlite v1.57.0
+require (
+	github.com/jackgraver/j-cli v0.2.0
+	modernc.org/sqlite v1.57.0
+)
 
 require (
 	github.com/dustin/go-humanize v1.0.1 // indirect
