@@ -1,8 +1,5 @@
-# The stand-in agent: curl and a shell, nothing else.
-#
-# Real mini-bot lives in ../../mini-bot and has its own image. This exists
-# only because the agent cannot report yet (see ../README.md), and should be
-# deleted once it can.
+# An OTLP sender for the collector to receive from: curl and a shell, nothing
+# else. See ../README.md.
 
 FROM alpine:3.22
 

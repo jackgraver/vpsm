@@ -30,10 +30,9 @@ spools, the collector runs `mini-bot export` on the host whenever it runs
 and acks what it stored. `../mini-bot/deploy/` installs the agent as a systemd
 service.
 
-`e2e/` runs both halves in containers and asserts the protocol over real
-HTTP (`e2e/check.sh`). **It is out of date**: its `curl` stand-in agent
-still writes the pre-OpenTelemetry JSON to `POST /v1/reports`, so it fails
-until it is rewritten to send OTLP.
+`e2e/` runs the collector in containers with a `curl`-based OTLP sender and
+asserts the HTTP receiver, storage and views (`e2e/check.sh`). mini-bot never
+pushes; the pull path is covered by `collector/internal/pull`'s tests.
 
 `AGENT-CONTRACT.md` is the working document the protocol was settled in:
 what the agent provides field by field and the decisions reached on each.
@@ -88,10 +87,9 @@ as `blocked`.
   the host's resource attributes, since OTLP has no per-batch header.
   Spooled samples carry no process list; the newest reading carries it, on
   export, because the collector keeps only the newest snapshot anyway.
-- **OTLP/JSON is large**: about 8.5 KB a sample with one filesystem and one
-  interface, ~50 KB on a host with twenty docker interfaces, against
-  1.5–2 KB before. That shortens how long the spool's cap lasts without a
-  pull; compressing the spool would win most of it back.
+- **OTLP/JSON is large** (about 8.5 KB a sample with one filesystem and one
+  interface, ~50 KB with twenty docker interfaces), so the agent compresses
+  its spool about twentyfold and SSH compresses the transfer.
 - **Invalid samples are discarded, not held.** A pulled sample that fails
   validation is dropped individually and acked past, the pull equivalent of
   a 4xx the agent must not retry; holding it would block everything behind.

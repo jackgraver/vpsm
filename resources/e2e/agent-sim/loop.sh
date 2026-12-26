@@ -1,7 +1,7 @@
 #!/bin/sh
 #
-# Report to the collector on an interval, the way mini-bot will once its
-# reporting half exists. A stand-in, not a model answer — see ../README.md.
+# Push to the collector's OTLP receiver on an interval, as any OpenTelemetry
+# exporter would. mini-bot does not push — see ../README.md.
 #
 # Two things here are deliberate rather than incidental, because they are the
 # agent behaviours worth having a live example of:
@@ -31,7 +31,7 @@ set -eu
 interval=${VPSM_INTERVAL_SECS:-5}
 backfill=${SIM_BACKFILL:-30}
 token=${VPSM_COLLECTOR_TOKEN:-}
-endpoint="${VPSM_COLLECTOR_URL%/}/v1/reports"
+endpoint="${VPSM_COLLECTOR_URL%/}/v1/metrics"
 
 export INTERVAL_SECS="$interval"
 
