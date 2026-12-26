@@ -39,6 +39,7 @@ re-measures all of it on whatever box you run it on.
   semantic-convention names, hand-written (no serde). Also where values the
   collector would reject are made safe.
 - `src/spool.rs` — the on-disk backlog: append, rotate, thin, drop, ack.
+- `src/lz.rs` — LZ4 block compression for sealed spool segments.
 - `src/export.rs` — `mini-bot export [--follow]`, the command the collector
   runs over SSH to drain the spool.
 - `src/logs.rs` — `mini-bot logs [...]`: runs `journalctl -o export` and
@@ -205,11 +206,17 @@ before changing it:
   be appending to it. Deletes and rewrites take a `flock`; appends do not.
 - **Spooled samples carry no process list.** The collector keeps only the
   newest snapshot, so the full newest sample lives in `latest` and export
-  attaches it. Even so, OTLP/JSON is verbose and a spooled sample grows
-  with interface and filesystem count: about 8.5 KB with one of each, ~50 KB
-  on a host with twenty docker interfaces. At a 5s interval and the default
-  200 MiB cap, that host starts thinning after about two hours without a
-  pull.
+  attaches it.
+- **Sealed segments are compressed** (`lz.rs`, a hand-written LZ4 block so
+  `libc` stays the only dependency). OTLP/JSON is verbose, about 8.5 KB a
+  sample with one filesystem and one interface and ~50 KB with twenty docker
+  interfaces, but consecutive samples barely differ: measured at 20x, 24 KB
+  down to 1.2 KB. The active segment stays plain text so a follower can tail
+  it. The cap counts compressed bytes. `export` sends plain JSON; `ssh -C`
+  compresses it in transit.
+- **A segment can be replaced between listing and opening it.** `export`
+  then lists again; moving on instead would let an ack cover samples that
+  were never sent.
 - **Thinning before dropping.** Past half the cap, the oldest sealed
   segments are rewritten to one sample per `VPSM_SPOOL_THIN_SECS`. The wire
   carries counters, so averages across a thinned window stay exact.

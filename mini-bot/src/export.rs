@@ -121,8 +121,10 @@ struct Tail {
     dir: PathBuf,
     /// Highest seq already sent.
     sent: u64,
-    /// The segment being read and the byte offset reached in it.
-    position: Option<(u64, u64)>,
+    /// The segment being read, whether it was thinned, and the byte offset
+    /// reached in it. Thinning rewrites the text, so an offset from before
+    /// it means nothing after.
+    position: Option<(u64, bool, u64)>,
 }
 
 impl Tail {
@@ -133,32 +135,48 @@ impl Tail {
     /// Send every sample past `self.sent`, then the latest reading if it is
     /// newer still. Returns whether anything went out.
     fn send_new(&mut self, out: &mut impl Write) -> io::Result<bool> {
+        self.send_listed(spool::segments(&self.dir)?, out)
+    }
+
+    fn send_listed(
+        &mut self,
+        mut segments: Vec<spool::Segment>,
+        out: &mut impl Write,
+    ) -> io::Result<bool> {
         let latest = spool::read_latest(&self.dir).ok();
         let mut any = false;
         let mut batch: Vec<spool::Line> = Vec::new();
 
-        let segments = spool::segments(&self.dir)?;
-        for (i, seg) in segments.iter().enumerate() {
+        let mut i = 0;
+        while let Some(seg) = segments.get(i) {
+            i += 1;
             // Skip segments wholly sent: every seq in one is below the next
             // segment's first, so if that is at or before sent+1 there is
             // nothing new here. This keeps a follower from re-reading the
             // whole backlog every poll.
-            if segments.get(i + 1).is_some_and(|next| next.first_seq <= self.sent + 1) {
+            if segments.get(i).is_some_and(|next| next.first_seq <= self.sent + 1) {
                 continue;
             }
             let offset = match self.position {
-                Some((first, offset)) if first == seg.first_seq => offset,
+                Some((first, thinned, offset)) if (first, thinned) == (seg.first_seq, seg.thinned) => offset,
                 _ => 0,
             };
             let (lines, end) = match spool::read_lines(&seg.path, offset) {
                 Ok(read) => read,
-                // Thinned or acked away between listing and opening.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                // Compressed, thinned or acked away between listing and
+                // opening. List again rather than move on: skipping it would
+                // let the cursor pass samples that were never sent.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    segments = spool::segments(&self.dir)?;
+                    i = 0;
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
-            self.position = Some((seg.first_seq, end));
+            self.position = Some((seg.first_seq, seg.thinned, end));
             for line in lines {
-                if line.seq <= self.sent {
+                // Queued counts as sent: a second listing covers it again.
+                if line.seq <= batch.last().map_or(self.sent, |queued| queued.seq) {
                     continue;
                 }
                 batch.push(line);
@@ -295,6 +313,31 @@ mod tests {
         w.append(2, "{\"n\":2}", "{\"n\":2,\"p\":1}").unwrap();
         let mut out = Vec::new();
         assert!(!tail.send_new(&mut out).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_segment_compressed_after_listing_is_still_sent_once() {
+        let dir = temp("relist");
+        let mut w = spool::Writer::open(&dir, 1 << 30, 60).unwrap();
+        // Two samples fill a segment, so seven make three sealed and one active.
+        let json = format!("{{\"f\":\"{}\"}}", "x".repeat(600_000));
+        for i in 1..=7 {
+            w.append(i, &json, "{}").unwrap();
+        }
+        fs::remove_file(dir.join("latest")).unwrap();
+
+        // The listing a follower would hold from just before the third
+        // segment was compressed.
+        let mut listed = spool::segments(&dir).unwrap();
+        assert!(listed[2].packed);
+        listed[2].path.set_extension("");
+
+        let mut out = Vec::new();
+        let mut tail = Tail::new(dir.clone(), 0);
+        tail.send_listed(listed, &mut out).unwrap();
+        assert_eq!(tail.sent, 7);
+        assert_eq!(String::from_utf8(out).unwrap().matches("\"f\"").count(), 7);
         fs::remove_dir_all(dir).unwrap();
     }
 

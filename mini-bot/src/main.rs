@@ -17,6 +17,7 @@
 mod bench;
 mod export;
 mod logs;
+mod lz;
 mod config;
 mod metrics;
 mod procfs;

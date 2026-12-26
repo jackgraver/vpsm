@@ -12,6 +12,7 @@
 //! <dir>/latest                    "<seq>\t<sample with processes>"
 //! <dir>/<seq>.seg                 "<seq>\t<at_ms>\t<sample>" per line
 //! <dir>/<seq>.thin.seg            a segment that has been thinned
+//! <dir>/<seq>[.thin].seg.lz       either of those, compressed (see `lz`)
 //! <dir>/cursor                    highest seq the collector has stored
 //! <dir>/.lock                     flock serialising deletes and rewrites
 //! ```
@@ -26,6 +27,11 @@
 //! still be appending to it; it goes once a newer one exists.
 //!
 //! # Staying small
+//!
+//! A segment is compressed once it is sealed, about twentyfold: OTLP/JSON
+//! barely changes from one sample to the next. The one being written stays
+//! plain text, so appends are still a single write and a follower can tail
+//! it. The cap counts bytes on disk, after compression.
 //!
 //! Spooled samples carry no process list. The collector keeps only the
 //! newest process snapshot per host, so storing one per sample would be most
@@ -50,6 +56,8 @@ use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
+use crate::lz;
+
 /// Rotate to a new segment past this size. Small enough that acks free
 /// space promptly and thinning works in modest steps; large enough that a
 /// day's backlog is tens of files, not thousands.
@@ -60,6 +68,7 @@ const CURSOR_FILE: &str = "cursor";
 const LOCK_FILE: &str = ".lock";
 const SEGMENT_EXT: &str = ".seg";
 const THIN_MARK: &str = ".thin";
+const PACKED_EXT: &str = ".lz";
 
 /// One segment file on disk.
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +76,7 @@ pub struct Segment {
     pub first_seq: u64,
     pub path: PathBuf,
     pub thinned: bool,
+    pub packed: bool,
     pub bytes: u64,
 }
 
@@ -152,13 +162,22 @@ impl Writer {
         Ok(())
     }
 
-    /// Thin, then drop, the oldest sealed segments until the spool is within
-    /// its cap. Never touches the active segment.
+    /// Compress what has been sealed, then thin, then drop, the oldest
+    /// segments until the spool is within its cap. Never touches the active
+    /// segment.
     fn maintain(&mut self) -> io::Result<()> {
         let _lock = Lock::acquire(&self.dir)?;
         let mut all = segments(&self.dir)?;
         // The newest is the one just opened for writing.
         all.pop();
+        for seg in all.iter_mut().filter(|s| !s.packed) {
+            match pack(seg) {
+                Ok(packed) => *seg = packed,
+                // Still readable as it is, and a full disk is exactly when
+                // the dropping below has to go ahead.
+                Err(error) => eprintln!("mini-bot: cannot compress {}: {error}", seg.path.display()),
+            }
+        }
         let mut total: u64 = all.iter().map(|s| s.bytes).sum();
 
         let soft = self.max_bytes / 2;
@@ -216,15 +235,26 @@ fn thin(seg: &Segment, thin_ms: u64) -> io::Result<Segment> {
         kept.push_str(&format!("{}\t{}\t{}\n", line.seq, line.at_ms, line.json));
     }
 
-    let path = seg.path.with_file_name(format!("{:020}{THIN_MARK}{SEGMENT_EXT}", seg.first_seq));
-    replace(&path, kept.as_bytes())?;
-    remove(&seg.path)?;
-    Ok(Segment {
-        first_seq: seg.first_seq,
-        path,
-        thinned: true,
-        bytes: kept.len() as u64,
-    })
+    rewrite(seg, true, kept.as_bytes())
+}
+
+fn pack(seg: &Segment) -> io::Result<Segment> {
+    rewrite(seg, seg.thinned, &fs::read(&seg.path)?)
+}
+
+/// Replace a sealed segment with a compressed one holding `contents`.
+fn rewrite(seg: &Segment, thinned: bool, contents: &[u8]) -> io::Result<Segment> {
+    let mark = if thinned { THIN_MARK } else { "" };
+    let path =
+        seg.path.with_file_name(format!("{:020}{mark}{SEGMENT_EXT}{PACKED_EXT}", seg.first_seq));
+    let packed = lz::compress(contents);
+    // Synced because the original goes next: a power cut must not leave
+    // neither copy on disk.
+    replace_with(&path, &packed, true)?;
+    if path != seg.path {
+        remove(&seg.path)?;
+    }
+    Ok(Segment { first_seq: seg.first_seq, path, thinned, packed: true, bytes: packed.len() as u64 })
 }
 
 /// Record that the collector has stored everything up to `seq`, and delete
@@ -271,6 +301,10 @@ pub fn segments(dir: &Path) -> io::Result<Vec<Segment>> {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
+        let (name, packed) = match name.strip_suffix(PACKED_EXT) {
+            Some(inner) => (inner, true),
+            None => (name, false),
+        };
         let Some(stem) = name.strip_suffix(SEGMENT_EXT) else { continue };
         let (digits, thinned) = match stem.strip_suffix(THIN_MARK) {
             Some(digits) => (digits, true),
@@ -279,23 +313,37 @@ pub fn segments(dir: &Path) -> io::Result<Vec<Segment>> {
         let Ok(first_seq) = digits.parse() else { continue };
         // Raced with a delete: it is gone, which is fine.
         let Ok(meta) = entry.metadata() else { continue };
-        out.push(Segment { first_seq, path: entry.path(), thinned, bytes: meta.len() });
+        out.push(Segment { first_seq, path: entry.path(), thinned, packed, bytes: meta.len() });
     }
-    out.sort_by_key(|s| (s.first_seq, !s.thinned));
-    // Mid-thin, a segment briefly exists in both forms. The thinned one is
+    out.sort_by_key(|s| (s.first_seq, !s.thinned, !s.packed));
+    // Mid-rewrite, a segment briefly exists in both forms. The new one is
     // complete (it is renamed into place), so prefer it.
     out.dedup_by_key(|s| s.first_seq);
     Ok(out)
 }
 
-/// Read complete lines from `path` starting at byte `offset`. Returns them
+/// Read complete lines from `path` starting at byte `offset`, which counts
+/// uncompressed bytes so it survives the segment being compressed. Returns them
 /// with the offset just past the last complete line, so a caller tailing the
 /// file can resume there. A trailing line with no newline is still being
 /// written (or was cut off by a crash) and is left for later.
 pub fn read_lines(path: &Path, offset: u64) -> io::Result<(Vec<Line>, u64)> {
+    if path.to_str().is_some_and(|p| p.ends_with(PACKED_EXT)) {
+        let Some(text) = lz::decompress(&fs::read(path)?) else {
+            // Skipped like a torn line: failing here would wedge every
+            // later pull behind a segment that will never be readable.
+            eprintln!("mini-bot: {} is damaged; skipping it", path.display());
+            return Ok((Vec::new(), offset));
+        };
+        let start = text.len().min(offset as usize);
+        return complete_lines(&text[start..], offset);
+    }
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(offset))?;
-    let mut reader = BufReader::new(file);
+    complete_lines(BufReader::new(file), offset)
+}
+
+fn complete_lines(mut reader: impl BufRead, offset: u64) -> io::Result<(Vec<Line>, u64)> {
     let mut lines = Vec::new();
     let mut pos = offset;
     let mut buf = String::new();
@@ -334,10 +382,18 @@ fn parse_line(text: &str) -> Option<Line> {
 /// Atomically replace `path`: readers see the old contents or the new, never
 /// a partial write.
 fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
+    replace_with(path, contents, false)
+}
+
+fn replace_with(path: &Path, contents: &[u8], sync: bool) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".tmp{}", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    fs::write(&tmp, contents)?;
+    let mut file = File::create(&tmp)?;
+    file.write_all(contents)?;
+    if sync {
+        file.sync_all()?;
+    }
     fs::rename(&tmp, path)
 }
 
@@ -421,6 +477,20 @@ mod tests {
         format!("{{\"n\":{i}}}")
     }
 
+    /// Text that does not compress, for tests about sizes.
+    fn noise(n: usize, seed: u64) -> String {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut out = String::new();
+        while out.len() < n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            out.push_str(&format!("{x:016x}"));
+        }
+        out.truncate(n);
+        out
+    }
+
     #[test]
     fn appends_numbered_lines_and_keeps_latest() {
         let tmp = TempDir::new("append");
@@ -495,15 +565,51 @@ mod tests {
     }
 
     #[test]
+    fn sealed_segments_are_compressed_and_read_the_same() {
+        let tmp = TempDir::new("pack");
+        let json = format!("{{\"f\":\"{}\"}}", "x".repeat(1000));
+        let mut w = Writer::open(&tmp.0, 1 << 30, 60).unwrap();
+        w.append(0, &json, "{}").unwrap();
+        // A follower part way into the segment while it is still plain.
+        let plain = segments(&tmp.0).unwrap().remove(0);
+        let (_, offset) = read_lines(&plain.path, 0).unwrap();
+
+        let count = SEGMENT_BYTES / 1000 + 10;
+        for i in 1..count {
+            w.append(i, &json, "{}").unwrap();
+        }
+        let segs = segments(&tmp.0).unwrap();
+        assert_eq!(segs.iter().map(|s| s.packed).collect::<Vec<_>>(), [true, false]);
+        assert!(!plain.path.exists());
+        assert!(segs[0].bytes * 20 < SEGMENT_BYTES);
+        let seqs: Vec<_> = all_lines(&tmp.0).iter().map(|l| l.seq).collect();
+        assert_eq!(seqs, (1..=count).collect::<Vec<_>>());
+        // Its offset still points at the second line.
+        assert_eq!(read_lines(&segs[0].path, offset).unwrap().0[0].seq, 2);
+
+        ack(&tmp.0, count).unwrap();
+        assert_eq!(segments(&tmp.0).unwrap().len(), 1, "acks delete compressed segments too");
+    }
+
+    #[test]
+    fn a_damaged_segment_is_skipped() {
+        let tmp = TempDir::new("damaged");
+        let path = tmp.0.join("00000000000000000001.seg.lz");
+        fs::write(&path, b"not lz4").unwrap();
+        assert!(read_lines(&path, 0).unwrap().0.is_empty());
+        assert_eq!(Writer::open(&tmp.0, 1 << 30, 60).unwrap().next_seq, 2);
+    }
+
+    #[test]
     fn past_half_the_cap_old_segments_are_thinned_then_past_the_cap_dropped() {
         let tmp = TempDir::new("thin");
-        let filler = "x".repeat(200);
+        let filler = noise(200, 0);
         // One sample a second for ~1.2 segments' worth per segment written.
         let mut w = Writer::open(&tmp.0, 3 * SEGMENT_BYTES, 60).unwrap();
         let per_line = format!("{}\t{}\t{{\"f\":\"{filler}\"}}\n", 100_000, 100_000_000).len() as u64;
         let lines_per_segment = SEGMENT_BYTES / per_line + 1;
-        let json = format!("{{\"f\":\"{filler}\"}}");
         for i in 0..lines_per_segment * 3 {
+            let json = format!("{{\"f\":\"{}\"}}", noise(200, i));
             w.append(100_000_000 + i * 1000, &json, "{}").unwrap();
         }
 
@@ -524,8 +630,8 @@ mod tests {
         let tmp = TempDir::new("drop");
         let mut w = Writer::open(&tmp.0, SEGMENT_BYTES, 1).unwrap();
         // Every sample in its own one-second bucket: thinning cannot help.
-        let json = format!("{{\"f\":\"{}\"}}", "x".repeat(500));
         for i in 0..(SEGMENT_BYTES / 500) * 4 {
+            let json = format!("{{\"f\":\"{}\"}}", noise(500, i));
             w.append(i * 1000, &json, "{}").unwrap();
         }
         let segs = segments(&tmp.0).unwrap();
