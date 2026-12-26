@@ -1,20 +1,15 @@
 # git worktrees
 /.claude/worktrees/
 
-# mini-bot (Rust)
-/mini-bot/target
-/mini-bot/dist
+# j-mon-agent (Rust)
+/agent/target
+/agent/dist
 
-# collector (Go)
-/resources/collector/collector
-/resources/collector/vpsm-collector
-/resources/collector/dist
+# j-mon (Go)
+/app/j-mon
+/app/dist
 
 # collector runtime state (SQLite, plus its WAL sidecar files)
-vpsm.db
-vpsm.db-shm
-vpsm.db-wal
-
-# logs viewer (Go)
-/logs/viewer/vpsm-logs
-/logs/viewer/dist
+j-mon.db
+j-mon.db-shm
+j-mon.db-wal

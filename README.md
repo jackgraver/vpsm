@@ -1,12 +1,17 @@
-# VPSM (VPS Monitor)
+# j-mon
 
-A lightweight monitoring system for VPS hosts.
+Lightweight monitoring for a handful of servers: host metrics and logs, in the
+terminal, over plain SSH.
 
-**Layout:**
-- **mini-bot/** — tiny Rust agent deployed on each VPS, shared by both halves
-- **resources/** — host metrics: the Go collector pulls CPU/RAM/disk/network samples from mini-bot over SSH, stores them in SQLite and shows them in the terminal
-- **logs/** — log search: a Go TUI (`vpsm-logs`) that reads log files of any format and filters them by text and level
+- **[app/](app/)** — `j-mon`, which runs on your machine: pulls metrics into SQLite and shows them, and searches logs
+- **[agent/](agent/)** — `j-mon-agent`, a tiny Rust agent for each server, with no network code of its own
+- **[docs/](docs/)** — the wire protocol and log format
 
-**Status:** Resource monitoring works end to end over pull-over-SSH. Log search works on local files and stdin; pulling logs from a VPS is next.
+    j-mon status -pull user@host    # CPU, memory, disk at a glance
+    j-mon watch -pull user@host     # the same, live
+    j-mon logs -ssh user@host       # search a server's logs, live
+
+Metrics use OpenTelemetry's format and names, so other OpenTelemetry tools can
+read them and `j-mon serve` can receive them.
 
 For more details, see [CLAUDE.md](CLAUDE.md).
