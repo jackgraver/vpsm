@@ -26,12 +26,18 @@ collector over HTTP with `-remote <url> -token <tok>`. Both satisfy the same
 `internal/api.TestClientMatchesStorage` is the contract test that keeps the
 two readings identical.
 
+Settings resolve flag, then environment (`VPSM_*`), then default. Exit status:
+0 success, 1 failure, 2 a bad command line, 3 a bad environment variable, 130
+or 143 when Ctrl-C or SIGTERM cut a command short. `serve`, `watch` and
+`pull -follow` run until stopped, so for them that is 0.
+
 ## Layout
 
 - `main.go` — fixed entry point: a doc comment describing the app, then
   `func main() { startup.Run() }`. Don't add logic here.
-- `internal/startup/startup.go` — `startup.Run()` parses the command line
-  and wires each subcommand up.
+- `internal/startup` — `app.go` declares every command, flag and environment
+  variable for [j-cli](https://github.com/jackgraver/j-cli), which parses
+  them; `startup.go` runs each command.
 - `internal/protocol` — the mini-bot↔collector contract: OTLP decoding
   and encoding with the semconv names (`otlp.go`), the pull frame, and the
   `Report`/`Sample` types everything downstream works on. Changing the
@@ -51,7 +57,7 @@ two readings identical.
   text; colour and width are passed in, not discovered.
 - `internal/cli` — the command implementations, including pull fan-out
   and the reconnecting follow sessions behind `watch -pull`.
-- `internal/config` — settings, resolved flag > environment > default.
+- `internal/config` — defaults, and the checks on `serve`'s settings.
 
 ## Decisions worth not re-litigating
 
@@ -123,8 +129,8 @@ when stdout is not a terminal, and when `NO_COLOR` is set.
 
 ## Toolchain
 
-Go 1.25, module `vpsm-collector`. Three direct dependencies:
-`modernc.org/sqlite`, and the official OTLP protobuf types
+Go 1.25, module `vpsm-collector`. Four direct dependencies:
+`modernc.org/sqlite`, `j-cli`, and the official OTLP protobuf types
 (`go.opentelemetry.io/proto/otlp`) with the protobuf runtime they need. Only
 the `metrics`, `common` and `resource` packages are imported: the
 collector-service package would pull in gRPC, and `MetricsData` is the same

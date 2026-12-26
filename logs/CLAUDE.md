@@ -97,6 +97,9 @@ vpsm-logs [-q search] [-level warn] [-print] [path ...]
 - Several sources are interleaved into one timeline by timestamp.
 - When stdout is not a terminal (or with `-print`) the matching lines are
   printed instead, so the same flags work in a pipeline.
+- Flags may come before or after paths. Everything after `--` is a path, for
+  names that start with a dash.
+- Exit status: 0 success, 1 failure, 2 a bad flag.
 
 Keys: `/` search (live, as you type), `l`/`L` step the minimum level, `s`
 show/hide system lines, `h` show/hide health checks, `esc` removes the search and then the level,
@@ -125,7 +128,9 @@ stays put once you scroll up. The header says `● live`, then `ended`.
 `viewer/` follows the collector's shape: `main.go` is a doc comment and
 `startup.Run()`; nothing else goes there.
 
-- `internal/startup` — flags, stdin-vs-files, viewer-vs-print.
+- `internal/startup` — `app.go` declares the flags for
+  [j-cli](https://github.com/jackgraver/j-cli); `startup.go` decides
+  stdin-vs-files and viewer-vs-print.
 - `internal/load` — opening, gunzipping, directory expansion, line reading,
   interleaving several sources.
 - `internal/logline` — per-line level and timestamp detection. Stateful per
