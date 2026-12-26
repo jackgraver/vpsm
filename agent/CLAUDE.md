@@ -296,10 +296,6 @@ without the argument keeps the existing deploy user. Changes to the unit
 file or `journald-j-mon.conf` still go through `install.sh`; deploys ship
 only the binary.
 
-A host still running mini-bot, the agent's old name, is moved over with
-`migrate-from-vpsm.sh` instead, from the same directory. Delete that script
-once no such host is left.
-
 The agent config entry on the VPS (`~/.config/j-cicd-agent.yaml`):
 
     - name: j-mon-agent
