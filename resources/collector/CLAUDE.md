@@ -38,13 +38,16 @@ or 143 when Ctrl-C or SIGTERM cut a command short. `serve`, `watch` and
 - `internal/startup` — `app.go` declares every command, flag and environment
   variable for [j-cli](https://github.com/jackgraver/j-cli), which parses
   them; `startup.go` runs each command.
-- `internal/protocol` — the mini-bot↔collector wire format. This is the
-  shared contract; changing it means changing the agent too. Start here.
+- `internal/protocol` — the mini-bot↔collector contract: OTLP decoding
+  and encoding with the semconv names (`otlp.go`), the pull frame, and the
+  `Report`/`Sample` types everything downstream works on. Changing the
+  mapping means changing the agent too. Start here.
 - `internal/storage` — SQLite: schema, ingest, reads (where counters become
   rates), retention sweep.
 - `internal/query` — the read-side types and the `Source` interface that
   both storage and the HTTP client implement.
-- `internal/api` — HTTP handlers, auth, request limits.
+- `internal/api` — HTTP handlers (the OTLP/HTTP receiver and the read
+  API), auth, request limits.
 - `internal/client` — reads a *remote* collector's API as a `query.Source`.
 - `internal/pull` — runs `mini-bot export` over SSH, stores each frame,
   acks it. Validation is per sample: an invalid one is discarded and acked
@@ -74,8 +77,8 @@ longer reasoning.
   integer-sortable, no timezone ambiguity. All times handed back are UTC.
 - **Counters are stored raw and rates derived on read.** This is the whole
   reason the protocol carries counters: if a report is lost, the next diff
-  spans the gap instead of leaving a hole. CPU percentages are ratios of
-  tick deltas, so the collector never needs to know `USER_HZ`.
+  spans the gap instead of leaving a hole. CPU is stored as seconds
+  (OTLP's `system.cpu.time`), and percentages are ratios of deltas.
 - **Process data is a snapshot, not a series.** One row per host, replaced
   per report, never per sample — a busy host has 500+ processes and
   high-cardinality command strings, and the question it answers is almost
@@ -126,14 +129,18 @@ when stdout is not a terminal, and when `NO_COLOR` is set.
 
 ## Toolchain
 
-Go 1.25, module `vpsm-collector`. Two direct dependencies
-(`modernc.org/sqlite` and `j-cli`); everything else is stdlib, and worth
-keeping that way. `go test ./...` covers storage, protocol validation, the API, the
+Go 1.25, module `vpsm-collector`. Four direct dependencies:
+`modernc.org/sqlite`, `j-cli`, and the official OTLP protobuf types
+(`go.opentelemetry.io/proto/otlp`) with the protobuf runtime they need. Only
+the `metrics`, `common` and `resource` packages are imported: the
+collector-service package would pull in gRPC, and `MetricsData` is the same
+message on the wire. Everything else is stdlib, and worth keeping that
+way. `go test ./...` covers storage, protocol validation, the API, the
 client/storage contract, and the renderers.
 
 `Dockerfile` builds the server as a container image — `CGO_ENABLED=0`, which
 the pure-Go SQLite driver is what makes possible. `../e2e` uses it to run the
-collector against agents on a container network, and `../e2e/check.sh`
+collector against OTLP senders on a container network, and `../e2e/check.sh`
 asserts over real HTTP the things unit tests can only assert in process:
 which code comes back on each rejection, that a retried flush counts as a
 duplicate, and that a `null` is still a `null` after JSON, SQLite and the

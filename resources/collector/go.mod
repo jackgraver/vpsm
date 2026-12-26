@@ -4,6 +4,8 @@ go 1.25.13
 
 require (
 	github.com/jackgraver/j-cli v0.2.0
+	go.opentelemetry.io/proto/otlp v1.11.0
+	google.golang.org/protobuf v1.36.12
 	modernc.org/sqlite v1.57.0
 )
 

@@ -10,37 +10,25 @@ end to end: that a retried flush is counted rather than written twice, that a
 rejection carries a code an agent can branch on, and that a `null` is still a
 `null` after crossing JSON, SQLite and a terminal renderer.
 
-## Read this first: this harness covers HTTP ingest only
+## What it covers
 
-Since this was written the agent and collector moved to pull over SSH (see
-`../CLAUDE.md`); the agent no longer pushes at all, so the stand-in
-below is the only HTTP sender there will be. The pull path shares
-validation and storage with HTTP ingest and is covered by
-`collector/internal/pull` tests. The original note follows.
+mini-bot never pushes: the collector pulls from it over SSH (see
+`../CLAUDE.md`), and that path is covered by `collector/internal/pull`'s
+tests. What this harness covers is the collector's other way in, the
+OTLP/HTTP receiver at `POST /v1/metrics`, plus the validation, storage and
+views both ways share.
 
-### The agent cannot report over HTTP
-
-`mini-bot` has no HTTP client, no serialisation and no buffering — see
-`../../mini-bot/CLAUDE.md`. It reads `VPSM_COLLECTOR_URL`, logs that reporting
-isn't built, and samples locally. So the agent→collector leg cannot be tested
-with the real agent today, and this harness does the next best thing:
-
-| | What it is | What it proves today |
-|---|---|---|
-| `collector` | The real collector | Everything. Serves ingest and reads from a container. |
-| `agent-sim` | A stand-in: `curl` plus a shell script that generates protocol-conformant reports | The ingest path, over the network, from a separate container |
-| `mini-bot` | The real agent (profile `agent`) | That it builds for and runs in a container, and samples `/proc` there |
-
-`agent-sim` exists to be deleted. Once the agent reports, drop the `agent`
-profile from `mini-bot`, give it the same `VPSM_*` variables agent-sim has,
-and remove the sim — the checks in `check.sh` do not care which of them is
-sending, so they become the agent's acceptance tests unchanged.
+| | What it is |
+|---|---|
+| `collector` | The real collector, serving ingest and reads from a container. |
+| `agent-sim` | An OTLP sender: `curl` plus a shell script producing the metrics mini-bot does, with fixed numbers to assert on. |
+| `mini-bot` | The real agent (profile `agent`). Shows that it builds for and runs in a container; it samples into its own spool and reports to nobody. |
 
 ## Running it
 
 ```sh
 docker compose up --build -d     # collector + two stand-in agents
-./check.sh                       # 35 assertions over HTTP
+./check.sh                       # 38 assertions over HTTP
 docker compose down              # tear down; the database is ephemeral
 ```
 
@@ -94,7 +82,8 @@ Its process table is where the contract's sharp edges are visible:
 
 Four things there are deliberate, and `check.sh` asserts each:
 
-- **780.5%** — `cpu_pct` is a share of one core and routinely exceeds 100.
+- **780.5%** — the collector shows a share of one core, which routinely exceeds
+  100. On the wire it is a share of all of them: 1.95125 on four cores.
   Anything in the stack validating it against 100 would reject real data.
 - **`n/a` on pid 2048 against `0B/s` on pid 4096** — the first had its I/O
   read denied by ptrace, the second genuinely did no I/O. Null is not zero,
@@ -121,10 +110,9 @@ docker compose --profile agent run --rm mini-bot --once
 # What the agent costs the box it watches.
 docker compose --profile agent run --rm mini-bot --bench
 
-# Hand-build a report and post it. The protocol is JSON over HTTP precisely
-# so this works; `code` is what an agent branches on, and its prose is not.
+# Hand-build an OTLP request and post it.
 ./agent-sim/gen-report.sh my-host 1 | curl -sS -X POST \
-    http://127.0.0.1:8777/v1/reports \
+    http://127.0.0.1:8777/v1/metrics \
     -H 'Authorization: Bearer dev' -H 'Content-Type: application/json' \
     --data-binary @-
 
@@ -133,9 +121,8 @@ PROFILE=hot ./agent-sim/gen-report.sh my-host 1 | ...
 ```
 
 `gen-report.sh <host-id> [samples] [tick] [end-epoch]` is also the readable
-reference for the wire bytes, with the reasoning for each field inline — the
-agent side has to hand-roll this JSON, and the generator is what it can be
-diffed against.
+reference for the wire bytes. mini-bot's own output is in
+`../collector/internal/protocol/testdata/mini-bot-sample.json`.
 
 ### Testing an outage
 
@@ -155,11 +142,10 @@ container. Same class of failure from the agent's side — the collector is
 unreachable, retry later — and worth knowing so it doesn't read as a
 misconfiguration.
 
-The real agent will buffer and flush the missed samples here. The stand-in
-does not: it advances its counters across the outage and drops what it could
-not send, so what this shows is the "keep trying and recover" half, not the
-buffer. (Its backoff only runs on the opening batch; in steady state it
-simply retries on the next interval.)
+The stand-in does not buffer: it advances its counters across the outage and
+drops what it could not send. (Its backoff only runs on the opening batch; in
+steady state it simply retries on the next interval.) mini-bot's equivalent is
+its spool, which keeps every sample until a collector has pulled it.
 
 What the collector does with the gap is the part worth looking at, and it is
 the whole argument for sending counters rather than rates:

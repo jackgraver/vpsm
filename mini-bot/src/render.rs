@@ -294,6 +294,7 @@ pub(crate) mod tests {
         let sample = Sample {
             elapsed_secs: 5.0,
             uptime_secs: 90_061.0,
+            boot_time_secs: 1_794_689_822,
             load: host::Load { one: 0.5, five: 1.0, fifteen: 0.75 },
             cpu: cpu::Usage {
                 busy_pct: 12.5,

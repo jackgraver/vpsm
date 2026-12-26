@@ -1,5 +1,13 @@
 # mini-bot ↔ collector contract
 
+> **Superseded on the wire.** The agent and collector now speak
+> OpenTelemetry (OTLP metrics with semantic-convention names); see
+> `CLAUDE.md` ("Wire protocol") and `collector/internal/protocol/otlp.go`.
+> The decisions below about *what* is carried and why (counters not rates,
+> MemAvailable, reserved blocks, inodes, steal, null is not zero) still
+> hold; the field names, `cpu.ticks`, `POST /v1/reports` and the
+> `{accepted, duplicate}` response are history.
+
 A working document between the two halves of VPSM. The mini-bot side wrote
 it; the collector side should edit it in place — correct what's wrong, answer
 the open questions, strike what you don't want. It is not a spec yet, and

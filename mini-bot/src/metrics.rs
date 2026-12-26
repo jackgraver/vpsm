@@ -31,6 +31,8 @@ pub struct Sample {
     /// should trust this over the interval it was told about.
     pub elapsed_secs: f64,
     pub uptime_secs: f64,
+    /// Boot time from `/proc/stat`, seconds since the epoch; 0 if unread.
+    pub boot_time_secs: u64,
     pub load: host::Load,
     pub cpu: cpu::Usage,
     /// Per-CPU usage. Worth keeping separate from the aggregate: a
@@ -141,6 +143,7 @@ impl Sampler {
             ),
             procs_running: cpu.procs_running,
             procs_blocked: cpu.procs_blocked,
+            boot_time_secs: cpu.boot_time_secs,
             cpu_ticks: cpu.total,
             net_counters: networks.clone(),
             memory,

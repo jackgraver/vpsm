@@ -35,9 +35,11 @@ re-measures all of it on whatever box you run it on.
   each, independent of one another.
 - `src/render.rs` — human-readable text for a `Sample`. A local debugging
   view only (`--once`); nothing should ever parse it.
-- `src/wire.rs` — a `Sample` as the collector's protocol JSON, hand-written
-  (no serde). Also where values the collector would reject are made safe.
+- `src/wire.rs` — a `Sample` as OpenTelemetry metrics in OTLP/JSON, with
+  semantic-convention names, hand-written (no serde). Also where values the
+  collector would reject are made safe.
 - `src/spool.rs` — the on-disk backlog: append, rotate, thin, drop, ack.
+- `src/lz.rs` — LZ4 block compression for sealed spool segments.
 - `src/export.rs` — `mini-bot export [--follow]`, the command the collector
   runs over SSH to drain the spool.
 - `src/logs.rs` — `mini-bot logs [...]`: runs `journalctl -o export` and
@@ -187,8 +189,8 @@ service reads them from `/etc/vpsm/mini-bot.env`. **`VPSM_HOST_ID` is
 required to monitor and the agent exits non-zero without it**: hostnames
 are not unique across VPSes, and data filed under the wrong host is found
 weeks later. `export` runs over a bare SSH session without that
-environment, so it reads the host block from the spool (`host.json`) and
-finds the spool at the default path, or `--spool <dir>`.
+environment; every spooled sample already carries the host's resource
+attributes, and it finds the spool at the default path, or `--spool <dir>`.
 
 ## The spool
 
@@ -204,7 +206,17 @@ before changing it:
   be appending to it. Deletes and rewrites take a `flock`; appends do not.
 - **Spooled samples carry no process list.** The collector keeps only the
   newest snapshot, so the full newest sample lives in `latest` and export
-  attaches it. This keeps a sample around 1.5–2 KB.
+  attaches it.
+- **Sealed segments are compressed** (`lz.rs`, a hand-written LZ4 block so
+  `libc` stays the only dependency). OTLP/JSON is verbose, about 8.5 KB a
+  sample with one filesystem and one interface and ~50 KB with twenty docker
+  interfaces, but consecutive samples barely differ: measured at 20x, 24 KB
+  down to 1.2 KB. The active segment stays plain text so a follower can tail
+  it. The cap counts compressed bytes. `export` sends plain JSON; `ssh -C`
+  compresses it in transit.
+- **A segment can be replaced between listing and opening it.** `export`
+  then lists again; moving on instead would let an ack cover samples that
+  were never sent.
 - **Thinning before dropping.** Past half the cap, the oldest sealed
   segments are rewritten to one sample per `VPSM_SPOOL_THIN_SECS`. The wire
   carries counters, so averages across a thinned window stay exact.
@@ -214,22 +226,34 @@ before changing it:
 
 ## Wire format notes
 
-Field names follow `../resources/collector/internal/protocol/protocol.go`, not this
-crate's internal naming (`filesystems`/`mount_point`/`fs_type`, `cpu.ticks`
-rather than percentages). The rules from the protocol that this side
-enforces:
+The wire is OpenTelemetry: each sample is OTLP `ResourceMetrics` (the host,
+plus one resource per top process on the newest sample), and export joins
+them into an `ExportMetricsServiceRequest` in OTLP/JSON. The collector's
+decoder is `../resources/collector/internal/protocol/otlp.go`; both ends
+are tested against `../resources/collector/internal/protocol/testdata/mini-bot-sample.json`,
+which `VPSM_UPDATE_GOLDEN=1 cargo test` regenerates.
 
-- **Counters, not rates**, for CPU ticks (all eight states) and interface
-  bytes/packets/errors/drops. `Sample` carries the raw readings alongside
-  the rates `--once` displays. Per-process figures stay rates.
-- `procs_running`/`procs_blocked` and `uptime_secs` on every sample.
-- `at` from the local clock even if it looks unsynchronised.
+Names are the semantic conventions for system and process metrics
+(`system.cpu.time`, `system.memory.usage`, `system.filesystem.usage`,
+`system.network.io`, `process.cpu.utilization`, …). Where they have no name
+the hostmetrics receiver's is used (`system.filesystem.inodes.usage`,
+`system.processes.count`), and failing that one under `vpsm.`; each case is
+commented in `wire.rs`. The rules this side enforces:
+
+- **Counters, not rates.** CPU time (seconds, all eight modes) and interface
+  bytes/packets/errors/drops are cumulative `Sum`s whose start time is
+  `btime` from `/proc/stat`, fixed for the life of a boot. Per-process
+  figures stay rates, as gauges whose start time is the sample window.
+- **Process CPU is semconv's utilization**: a share of every core, 0..1.
+  The agent measures a share of one core and divides by the CPU count.
+- Run-queue and blocked counts, uptime and the CPU count on every sample.
+- Timestamps from the local clock even if it looks unsynchronised.
 - Anything the collector rejects is fixed in `wire.rs` rather than shipped:
   control characters in process names/commands, commands over 512 bytes,
   more than 64 top processes, non-finite floats. A rejected sample is
   discarded, so a bug here is silent data loss — keep the tests honest.
 
-Not carried by v1: per-CPU breakdowns, per-block-device disk I/O, and
+Not on the wire yet: per-CPU breakdowns, per-block-device disk I/O, and
 `cached`/`buffers` memory. They stay in `Sample` for `--once`.
 
 ## Logs

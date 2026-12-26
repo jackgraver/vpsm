@@ -153,7 +153,7 @@ func (s *Store) loadSamples(ctx context.Context, hostID string, history int) (ma
 	for rows.Next() {
 		var r record
 		var atMs, receivedMs int64
-		t := &r.snap.Ticks
+		t := &r.snap.CPUTime
 		if err := rows.Scan(
 			&r.hostID, &r.id, &atMs, &receivedMs, &r.snap.UptimeSecs, &r.snap.ElapsedSecs,
 			&r.snap.ProcsRunning, &r.snap.ProcsBlocked,
@@ -402,8 +402,9 @@ func rebooted(cur, prev *query.Snapshot) bool {
 }
 
 func deriveCPU(cur, prev *query.Snapshot) {
-	total := cur.Ticks.Total()
-	before := prev.Ticks.Total()
+	c, p := cur.CPUTime, prev.CPUTime
+	total := c.Total()
+	before := p.Total()
 	if total <= before {
 		// No movement, or the counters reset under us.
 		return
@@ -412,21 +413,20 @@ func deriveCPU(cur, prev *query.Snapshot) {
 
 	cur.CPU = query.CPUUsage{
 		Derived:   true,
-		BusyPct:   tickPct(cur.Ticks.Busy(), prev.Ticks.Busy(), window),
-		UserPct:   tickPct(cur.Ticks.User+cur.Ticks.Nice, prev.Ticks.User+prev.Ticks.Nice, window),
-		SystemPct: tickPct(cur.Ticks.System+cur.Ticks.IRQ+cur.Ticks.SoftIRQ, prev.Ticks.System+prev.Ticks.IRQ+prev.Ticks.SoftIRQ, window),
-		IowaitPct: tickPct(cur.Ticks.Iowait, prev.Ticks.Iowait, window),
-		StealPct:  tickPct(cur.Ticks.Steal, prev.Ticks.Steal, window),
+		BusyPct:   timePct(c.Busy(), p.Busy(), window),
+		UserPct:   timePct(c.User+c.Nice, p.User+p.Nice, window),
+		SystemPct: timePct(c.System+c.IRQ+c.SoftIRQ, p.System+p.IRQ+p.SoftIRQ, window),
+		IowaitPct: timePct(c.Iowait, p.Iowait, window),
+		StealPct:  timePct(c.Steal, p.Steal, window),
 	}
 }
 
-// tickPct is one state's share of the ticks that elapsed. Because it is a
-// ratio of deltas, the collector never needs to know USER_HZ.
-func tickPct(cur, prev, window uint64) float64 {
-	if cur < prev || window == 0 {
+// timePct is one mode's share of the CPU time that elapsed.
+func timePct(cur, prev, window float64) float64 {
+	if cur < prev || window <= 0 {
 		return 0
 	}
-	return float64(cur-prev) / float64(window) * 100
+	return (cur - prev) / window * 100
 }
 
 func deriveNet(cur, prev *query.Snapshot, elapsed float64) {

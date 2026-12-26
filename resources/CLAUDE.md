@@ -30,27 +30,44 @@ spools, the collector runs `mini-bot export` on the host whenever it runs
 and acks what it stored. `../mini-bot/deploy/` installs the agent as a systemd
 service.
 
-`e2e/` runs both halves in containers and asserts the protocol over real
-HTTP (`e2e/check.sh`). The agent never pushes, so the agent side of that is a
-`curl`-based stand-in; it still covers the HTTP ingest path, which the pull
-path shares validation and storage with.
+`e2e/` runs the collector in containers with a `curl`-based OTLP sender and
+asserts the HTTP receiver, storage and views (`e2e/check.sh`). mini-bot never
+pushes; the pull path is covered by `collector/internal/pull`'s tests.
 
 `AGENT-CONTRACT.md` is the working document the protocol was settled in:
 what the agent provides field by field and the decisions reached on each.
-It predates the move from push to pull, which changed only the transport.
+It predates the move from push to pull and the move to OpenTelemetry, which
+changed the transport and the encoding but not what is carried.
 
 ## Wire protocol
 
-Decided and implemented on the collector side, and reconciled against
-`AGENT-CONTRACT.md` (the working document between the two halves — read it
-for the reasoning behind each choice). The authoritative definition is
-`collector/internal/protocol/protocol.go`; change both ends together.
+**OpenTelemetry metrics.** The agent emits OTLP `ResourceMetrics` in
+OTLP/JSON with names from the OpenTelemetry semantic conventions: the host
+is one resource (`host.id`, `host.name`, `os.*`), and each top process is a
+resource of its own carrying `host.id` and `process.*`. The collector
+decodes OTLP into its own `Report`/`Sample` types and stores those; nothing
+past `protocol.Decode` sees OTLP. The authoritative mapping is
+`collector/internal/protocol/otlp.go` (every metric name is a constant
+there) and `../mini-bot/src/wire.rs`; change both ends together. Both are
+tested against `collector/internal/protocol/testdata/mini-bot-sample.json`,
+which mini-bot's tests write.
+
+Where semconv has no name, the hostmetrics receiver's is used
+(`system.filesystem.inodes.usage`, `system.processes.count` for the
+run-queue figures, `system.linux.cpu.load_*`), and failing that one under
+`vpsm.` (`vpsm.system.thread.count`, `vpsm.process.disk.io.rate`,
+`vpsm.process.state`). Semconv's `cpu.mode` has no softirq, so it travels as
+`softirq`; its `process.state` has no uninterruptible sleep, so that travels
+as `blocked`.
+
+`AGENT-CONTRACT.md` has the reasoning behind what is carried.
 
 - **Transport: pull over SSH.** The collector is not always running —
   typically a laptop, behind NAT, which a VPS cannot reach but which can
   always reach the VPS. So the agent spools every sample to disk and the
   collector runs `ssh <host> mini-bot export`, which streams one JSON
-  `PullFrame` per line (`protocol/pull.go`). The collector writes
+  `PullFrame` per line (`protocol/pull.go`), each wrapping an OTLP
+  request. The collector writes
   `ack <cursor>` back on stdin once a frame is *committed*, and only then
   does the agent delete it. SSH is the auth; the agent has no network code
   and its unit denies it sockets entirely. `export --follow` keeps the
@@ -61,20 +78,26 @@ for the reasoning behind each choice). The authoritative definition is
   minutes. Past half its cap (`VPSM_SPOOL_MAX_MB`) the oldest samples are
   thinned to one per `VPSM_SPOOL_THIN_SECS` — lossless for averages, since
   the wire carries counters — and only past the full cap are they dropped.
-- **HTTP push still exists** on the collector (`serve`, `POST /v1/reports`,
-  bearer token, optional gzip) for a collector that does run all the time.
-  The agent does not implement it.
-- **Payload**: one report = one host's identity + a batch of 1..1024
-  samples. Host metadata travels once per report, not once per sample.
+- **HTTP push is an OTLP/HTTP receiver** (`serve`, `POST /v1/metrics`,
+  OTLP/JSON or protobuf, bearer token, optional gzip), so any OpenTelemetry
+  exporter can feed a collector that runs all the time. The agent does not
+  push.
+- **Payload**: a sample is every data point sharing one host and one
+  timestamp; a host takes 1..1024 per request. Every spooled sample carries
+  the host's resource attributes, since OTLP has no per-batch header.
   Spooled samples carry no process list; the newest reading carries it, on
   export, because the collector keeps only the newest snapshot anyway.
+- **OTLP/JSON is large** (about 8.5 KB a sample with one filesystem and one
+  interface, ~50 KB with twenty docker interfaces), so the agent compresses
+  its spool about twentyfold and SSH compresses the transfer.
 - **Invalid samples are discarded, not held.** A pulled sample that fails
   validation is dropped individually and acked past, the pull equivalent of
   a 4xx the agent must not retry; holding it would block everything behind.
 - **Idempotency**: `(host id, sample timestamp)` identifies a sample.
   Re-delivery is counted as a duplicate and dropped, not an error, so an
-  agent can retry a flush it is unsure landed. The response is
-  `{accepted, duplicate}`.
+  agent can retry a flush it is unsure landed. The HTTP response is OTLP's
+  `ExportMetricsServiceResponse`, with `partialSuccess` when resources
+  could not be filed.
 - **Errors carry a stable code**: every non-2xx body is
   `{"error": "...", "code": "..."}` (HTTP ingest). The prose is for logs
   and its wording is not stable; `protocol.ErrorCode` is what to branch on.
@@ -83,8 +106,9 @@ for the reasoning behind each choice). The authoritative definition is
 
 Where the kernel exposes a cumulative counter, the agent forwards the
 counter and **the collector derives the rate** by diffing consecutive
-samples — CPU time as all eight `/proc/stat` tick states, network bytes,
-packets, errors and drops. The collector is the only end that can see
+samples — CPU time in seconds for all eight `/proc/stat` states, network
+bytes, packets, errors and drops. On the wire they are cumulative OTLP
+`Sum`s whose start time is the host's boot (`btime`). The collector is the only end that can see
 across a gap in delivery: if a report is lost, diffing counters costs one
 interval of resolution, where pre-computed rates would leave a hole nothing
 can reason about.
@@ -92,9 +116,9 @@ can reason about.
 The exception is anything whose identity does not survive between samples.
 **Per-process figures are rates the agent computes**, because PIDs are
 reused and short-lived processes appear and vanish inside one interval.
-`elapsed_secs` travels alongside so those rates can be interpreted.
+They travel as gauges whose start time marks the window they cover.
 
-`uptime_secs` is load-bearing: a drop between samples means the host
+`system.uptime` is load-bearing: a drop between samples means the host
 rebooted and every counter restarted, so the collector suppresses the
 derived figures across that boundary rather than reporting a spike.
 
@@ -114,17 +138,21 @@ answer that looks plausible:
 - **`steal` is carried and graded on its own scale** (warn 5%, crit 15%).
   It is time the hypervisor gave to another guest, and often the only
   evidence that a VPS is oversold.
-- **Process `cpu_pct` is a share of one core and may exceed 100.**
-  Validating it against 100 rejects real data.
-- **`procs_running` / `procs_blocked` are host gauges on every sample**, not
+- **Process CPU is a share of one core in the collector and may exceed
+  100.** On the wire it is semconv's `process.cpu.utilization`, a share of
+  every core (0..1); the agent divides by the core count and the decoder
+  multiplies back. Validating the collector's figure against 100 rejects
+  real data.
+- **Run-queue and blocked counts are host gauges on every sample**, not
   part of the snapshot-only process block. Paired with CPU `iowait` they
   separate "stuck on storage" from "busy", and that only reads as an answer
   over time.
-- **`null` is not zero.** A process's `io` is null when ptrace denied the
-  read, and `user` is null when the uid did not resolve. Both stay null
-  through the wire, the database, and the display.
+- **`null` is not zero.** A process's I/O is absent when ptrace denied the
+  read (no `vpsm.process.disk.io.rate` metric), and its user is absent when
+  the uid did not resolve (no `process.owner` attribute). Both stay null
+  through the decoder, the database, and the display.
 
-### Deliberately out of v1
+### Not on the wire yet
 
 Per-CPU breakdowns, per-block-device disk I/O, and `cached`/`buffers`
 memory. All are sampled by the agent and have nowhere to go on the wire

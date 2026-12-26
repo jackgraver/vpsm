@@ -88,10 +88,7 @@ fn monitor(config: &Config) {
     };
 
     let (identity, mut sampler) = sampler(config);
-    if let Err(error) = spool.write_host(&wire::host(host_id, &identity)) {
-        eprintln!("mini-bot: cannot write to spool {}: {error}", config.spool_dir.display());
-        process::exit(1);
-    }
+    let host = wire::Host::new(host_id, &identity);
 
     eprintln!(
         "mini-bot: watching {} as {host_id:?} ({} CPUs), sampling every {}s, top {} processes{}",
@@ -130,8 +127,8 @@ fn monitor(config: &Config) {
             .unwrap_or(0);
         let result = spool.append(
             at_ms,
-            &wire::sample(at_ms, &sample, false),
-            &wire::sample(at_ms, &sample, true),
+            &wire::sample(&host, at_ms, &sample, false),
+            &wire::sample(&host, at_ms, &sample, true),
         );
         // Report a failing disk once, and its recovery, not every interval.
         match result {

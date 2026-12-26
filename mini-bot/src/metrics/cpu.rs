@@ -113,6 +113,9 @@ pub struct Stat {
     /// Tasks currently blocked waiting on I/O. Sustained non-zero values here
     /// alongside high `iowait_pct` means the storage is the bottleneck.
     pub procs_blocked: u64,
+    /// When the host booted, in seconds since the epoch. Fixed for the life
+    /// of a boot, unlike anything derived from uptime.
+    pub boot_time_secs: u64,
 }
 
 pub fn read() -> io::Result<Stat> {
@@ -131,6 +134,7 @@ pub fn parse(text: &str) -> Stat {
             "ctxt" => stat.context_switches = procfs::field(rest, 0).unwrap_or(0),
             "procs_running" => stat.procs_running = procfs::field(rest, 0).unwrap_or(0),
             "procs_blocked" => stat.procs_blocked = procfs::field(rest, 0).unwrap_or(0),
+            "btime" => stat.boot_time_secs = procfs::field(rest, 0).unwrap_or(0),
             // cpu0, cpu1, ... The aggregate "cpu" line is matched above, so
             // anything still starting with "cpu" here is a single CPU.
             _ if label.starts_with("cpu") => stat.per_cpu.push(times(rest)),
@@ -208,6 +212,7 @@ softirq 555 1 2
         assert_eq!(stat.context_switches, 987_654);
         assert_eq!(stat.procs_running, 3);
         assert_eq!(stat.procs_blocked, 1);
+        assert_eq!(stat.boot_time_secs, 1_700_000_000);
     }
 
     #[test]

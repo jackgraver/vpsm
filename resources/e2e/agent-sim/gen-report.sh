@@ -1,18 +1,15 @@
 #!/bin/sh
 #
-# Emit one protocol-conformant report on stdout.
+# Emit one OTLP metrics request (OTLP/JSON) on stdout.
 #
-# This is a stand-in for mini-bot's unbuilt reporting half (see
-# ../README.md). It exists so the collector's ingest path can be exercised
-# end to end over real HTTP today, and so there is a known-good set of wire
-# bytes for the agent side to be compared against once it starts sending.
+# A stand-in sender for the collector's HTTP receiver, since mini-bot only
+# hands its samples over by pull (see ../README.md). It uses the same metric
+# names and attributes as mini-bot, plus fixed numbers check.sh can assert on.
 #
-# Hand-written JSON is the right shape for this job for the same reason the
-# protocol is JSON over HTTP: no schema compiler, readable in a diff, and
-# what an agent author needs to see is the bytes. The cost is that it can
-# drift from protocol.go silently — a renamed field would be ignored by Go's
-# decoder rather than rejected. ../check.sh is what catches that: it asserts
-# on *rendered values*, so a field that stops arriving shows up as a dash.
+# Hand-written so the bytes are readable. The cost is that it can drift from
+# otlp.go silently, because a receiver ignores metrics it does not know.
+# ../check.sh is what catches that: it asserts on *rendered values*, so a
+# metric that stops arriving shows up as a dash.
 #
 # Usage:
 #   gen-report.sh <host-id> [samples] [tick] [end-epoch]
@@ -59,6 +56,8 @@ healthy)
     fs_avail=29527900160
     fs_inodes_used=412000
     net_err_growth=0
+    blocked=1
+    load1=0.42 load5=0.55 load15=0.61
     ;;
 hot)
     d_steal=$(( ticks_per_sample / 4 ))       # 25% — past the 15% crit line
@@ -67,6 +66,8 @@ hot)
     fs_avail=1610612736
     fs_inodes_used=3250000                    # 99.2% of inodes
     net_err_growth=9
+    blocked=11
+    load1=7.21 load5=6.04 load15=4.88
     ;;
 *)
     echo "gen-report.sh: unknown PROFILE=$profile (want healthy or hot)" >&2
@@ -86,141 +87,224 @@ d_idle=$(( ticks_per_sample - d_user - d_nice - d_system - d_iowait - d_irq - d_
 
 mem_total=8589934592
 mem_avail=3221225472
-# total - MemAvailable, never total - MemFree. The collector documents this as
-# the thing nothing downstream should recompute; sending it the other way
-# would make a healthy box read as ~100% full.
+# total - MemAvailable, never total - MemFree, which would make a healthy box
+# read as ~100% full.
 mem_used=$(( mem_total - mem_avail ))
 
-printf '{'
-printf '"host":{'
-printf '"id":"%s",' "$host_id"
-printf '"hostname":"%s",' "${SIM_HOSTNAME:-$host_id}"
-printf '"os":"Alpine Linux 3.22",'
-printf '"kernel":"6.18.63",'
-printf '"cores":%d,' "$cores"
-printf '"agent_version":"agent-sim"'
-printf '},'
-printf '"samples":['
+# --- OTLP building blocks --------------------------------------------------
+
+# str|int <key> <value> — one attribute.
+str() { printf '{"key":"%s","value":{"stringValue":"%s"}}' "$1" "$2"; }
+int() { printf '{"key":"%s","value":{"intValue":"%s"}}' "$1" "$2"; }
+
+# Commas between siblings: `first=1` opens a list, `comma` separates it.
+comma() { [ "$first" = 1 ] || printf ','; first=0; }
+
+# metric <name> <unit> <counter|updown|gauge> — opens a metric; `end` closes it.
+metric() {
+    [ "$first_metric" = 1 ] || printf ','
+    first_metric=0
+    printf '{"name":"%s","unit":"%s",' "$1" "$2"
+    case "$3" in
+    counter) printf '"sum":{"aggregationTemporality":2,"isMonotonic":true,"dataPoints":[' ;;
+    updown) printf '"sum":{"aggregationTemporality":2,"isMonotonic":false,"dataPoints":[' ;;
+    gauge) printf '"gauge":{"dataPoints":[' ;;
+    esac
+    first=1
+}
+end() { printf ']}}'; }
+
+# point <asInt|asDouble> <value> [attribute...]
+#
+# 64-bit integers are strings in OTLP/JSON, doubles are plain numbers.
+point() {
+    kind=$1 value=$2
+    shift 2
+    comma
+    printf '{"startTimeUnixNano":"%s000000000","timeUnixNano":"%s000000000",' "$start" "$at"
+    [ "$kind" = asInt ] && value="\"$value\""
+    printf '"%s":%s' "$kind" "$value"
+    if [ $# -gt 0 ]; then
+        printf ',"attributes":[%s' "$1"
+        shift
+        for attribute; do printf ',%s' "$attribute"; done
+        printf ']'
+    fi
+    printf '}'
+}
+
+one() { metric "$1" "$2" "$3"; point "$4" "$5"; end; }
+
+# cpu <mode> <ticks> — seconds on the wire, from 100 Hz ticks.
+cpu() { point asDouble "$(printf '%d.%02d' $(( $2 / 100 )) $(( $2 % 100 )))" "$(str cpu.mode "$1")"; }
+
+# fs <device> <mount> <state> <value>
+fs() {
+    point asInt "$4" "$(str system.device.name "$1")" "$(str system.filesystem.mountpoint "$2")" \
+        "$(str system.filesystem.type ext4)" "$(str system.filesystem.state "$3")"
+}
+
+# net <metric> <unit> <interface attribute> <received> <transmitted>
+net() {
+    metric "$1" "$2" counter
+    point asInt "$4" "$(str "$3" eth0)" "$(str network.io.direction receive)"
+    point asInt "$5" "$(str "$3" eth0)" "$(str network.io.direction transmit)"
+    end
+}
+
+host_attributes() {
+    str host.id "$host_id"; printf ','
+    str host.name "${SIM_HOSTNAME:-$host_id}"; printf ','
+    str os.type linux; printf ','
+    str os.description 'Alpine Linux 3.22'; printf ','
+    str os.version 6.18.63
+}
+
+open_metrics() {
+    printf ']},"scopeMetrics":[{"scope":{"name":"mini-bot","version":"agent-sim"},"metrics":['
+    first_metric=1
+}
+
+# process <pid> <ppid> <name> <command> <state> <uid> <user> <threads>
+#         <cpu utilization> <rss> <virtual> <read/s> <write/s>
+#
+# "-" for the user or the rates leaves them out, which is how a sender says
+# "not measured". That is not the same as zero, and the collector must not
+# show it as zero.
+process() {
+    printf ',{"resource":{"attributes":['
+    host_attributes
+    printf ',%s,%s' "$(int process.pid "$1")" "$(int process.parent_pid "$2")"
+    printf ',%s,%s' "$(str process.executable.name "$3")" "$(str process.command_line "$4")"
+    printf ',%s,%s' "$(str vpsm.process.state "$5")" "$(int process.user.id "$6")"
+    [ "$7" = - ] || printf ',%s' "$(str process.owner "$7")"
+    open_metrics
+    one process.thread.count '{thread}' updown asInt "$8"
+    shift 8
+    one process.memory.usage By updown asInt "$2"
+    one process.memory.virtual By updown asInt "$3"
+    # Rates cover the last interval, so that is where they start.
+    boot=$start start=$(( at - interval ))
+    one process.cpu.utilization 1 gauge asDouble "$1"
+    if [ "$4" != - ]; then
+        metric vpsm.process.disk.io.rate By/s gauge
+        point asDouble "$4" "$(str disk.io.direction read)"
+        point asDouble "$5" "$(str disk.io.direction write)"
+        end
+    fi
+    start=$boot
+    printf ']}]}'
+}
+
+# --- the request -----------------------------------------------------------
+
+printf '{"resourceMetrics":['
 
 i=0
 while [ "$i" -lt "$samples" ]; do
     # i counts from the oldest sample, so counters advance with it and the
     # newest sample is the one stamped end_epoch.
     n=$(( tick + i ))
-    at=$(date -u -d "@$(( end_epoch - interval * (samples - 1 - i) ))" +%Y-%m-%dT%H:%M:%SZ)
+    at=$(( end_epoch - interval * (samples - 1 - i) ))
+    uptime=$(( 100000 + n * interval ))
+    start=$(( at - uptime ))
 
     [ "$i" -gt 0 ] && printf ','
-    printf '{'
-    printf '"at":"%s",' "$at"
+    printf '{"resource":{"attributes":['
+    host_attributes
+    open_metrics
 
-    # Not the configured interval: the agent reports the window it actually
-    # measured, because a loaded box is when the scheduler is least punctual.
-    printf '"elapsed_secs":%d.08,' "$interval"
-    printf '"uptime_secs":%d,' $(( 100000 + n * interval ))
+    metric system.cpu.time s counter
+    cpu user $(( 400000 + n * d_user ))
+    cpu nice $(( 1000 + n * d_nice ))
+    cpu system $(( 90000 + n * d_system ))
+    cpu idle $(( 3000000 + n * d_idle ))
+    cpu iowait $(( 20000 + n * d_iowait ))
+    cpu interrupt $(( 5000 + n * d_irq ))
+    cpu softirq $(( 8000 + n * d_softirq ))
+    cpu steal $(( 1500 + n * d_steal ))
+    end
+    one system.cpu.logical.count '{cpu}' updown asInt "$cores"
+    one system.linux.cpu.load_1m '{thread}' gauge asDouble "$load1"
+    one system.linux.cpu.load_5m '{thread}' gauge asDouble "$load5"
+    one system.linux.cpu.load_15m '{thread}' gauge asDouble "$load15"
+    one system.uptime s gauge asDouble "$uptime"
 
-    # Host gauges on every sample, not only inside the process block. Paired
-    # with CPU iowait they are what separates "stuck on storage" from "busy",
-    # and that only reads as an answer if they have history.
-    printf '"procs_running":3,'
-    printf '"procs_blocked":%d,' "$( [ "$profile" = hot ] && echo 11 || echo 1 )"
+    # Paired with CPU iowait these separate "stuck on storage" from "busy",
+    # and that only reads as an answer with history, so every sample has them.
+    metric system.processes.count '{process}' updown
+    point asInt 3 "$(str status running)"
+    point asInt "$blocked" "$(str status blocked)"
+    end
 
-    printf '"cpu":{"ticks":{'
-    printf '"user":%d,' $(( 400000 + n * d_user ))
-    printf '"nice":%d,' $(( 1000 + n * d_nice ))
-    printf '"system":%d,' $(( 90000 + n * d_system ))
-    printf '"idle":%d,' $(( 3000000 + n * d_idle ))
-    printf '"iowait":%d,' $(( 20000 + n * d_iowait ))
-    printf '"irq":%d,' $(( 5000 + n * d_irq ))
-    printf '"softirq":%d,' $(( 8000 + n * d_softirq ))
-    printf '"steal":%d' $(( 1500 + n * d_steal ))
-    printf '},'
-    printf '"load1":%s,"load5":%s,"load15":%s' \
-        "$( [ "$profile" = hot ] && echo 7.21 || echo 0.42 )" \
-        "$( [ "$profile" = hot ] && echo 6.04 || echo 0.55 )" \
-        "$( [ "$profile" = hot ] && echo 4.88 || echo 0.61 )"
-    printf '},'
-
-    printf '"memory":{'
-    printf '"total_bytes":%d,' "$mem_total"
-    printf '"used_bytes":%d,' "$mem_used"
-    printf '"available_bytes":%d,' "$mem_avail"
-    printf '"swap_total_bytes":2147483648,'
-    printf '"swap_used_bytes":%d' "$swap_used"
-    printf '},'
+    one system.memory.limit By updown asInt "$mem_total"
+    metric system.memory.usage By updown
+    point asInt "$mem_used" "$(str system.memory.state used)"
+    point asInt "$mem_avail" "$(str system.memory.state available)"
+    end
+    metric system.paging.usage By updown
+    point asInt "$swap_used" "$(str system.paging.state used)"
+    point asInt $(( 2147483648 - swap_used )) "$(str system.paging.state free)"
+    end
 
     # Two mounts, so the "fullest filesystem" column has something to pick
-    # between. available_bytes is carried because df-style fullness is
-    # used/(used+available) — the reserved-for-root blocks are excluded, which
-    # is why it is not redundant with total-used.
-    printf '"filesystems":['
-    printf '{"device":"/dev/vda1","mount_point":"/","fs_type":"ext4",'
-    printf '"total_bytes":53687091200,"used_bytes":%d,"available_bytes":%d,' "$fs_used" "$fs_avail"
-    printf '"inodes_total":3276800,"inodes_used":%d},' "$fs_inodes_used"
-    printf '{"device":"/dev/vdb1","mount_point":"/var/lib/docker","fs_type":"ext4",'
-    printf '"total_bytes":107374182400,"used_bytes":32212254720,"available_bytes":75161927680,'
-    printf '"inodes_total":6553600,"inodes_used":198000}'
-    printf '],'
+    # between. "reserved" is root's share: part of the total, but not of
+    # df-style fullness, which is used/(used+free).
+    metric system.filesystem.usage By updown
+    fs /dev/vda1 / used "$fs_used"
+    fs /dev/vda1 / free "$fs_avail"
+    fs /dev/vda1 / reserved $(( 53687091200 - fs_used - fs_avail ))
+    fs /dev/vdb1 /var/lib/docker used 32212254720
+    fs /dev/vdb1 /var/lib/docker free 75161927680
+    end
+    metric system.filesystem.inodes.usage '{inode}' updown
+    fs /dev/vda1 / used "$fs_inodes_used"
+    fs /dev/vda1 / free $(( 3276800 - fs_inodes_used ))
+    fs /dev/vdb1 /var/lib/docker used 198000
+    fs /dev/vdb1 /var/lib/docker free 6355600
+    end
 
-    # Counters, not rates. Errors and drops are counters too: the question is
-    # never the rate, it is whether they are moving at all.
-    printf '"net":[{'
-    printf '"iface":"eth0",'
-    printf '"rx_bytes":%d,' $(( 900000000 + n * 1250000 ))
-    printf '"tx_bytes":%d,' $(( 400000000 + n * 300000 ))
-    printf '"rx_packets":%d,' $(( 4200000 + n * 1100 ))
-    printf '"tx_packets":%d,' $(( 3100000 + n * 900 ))
-    printf '"rx_errors":%d,' $(( 7 + n * net_err_growth ))
-    printf '"tx_errors":0,'
-    printf '"rx_dropped":%d,' $(( 3 + n * net_err_growth ))
-    printf '"tx_dropped":0'
-    printf '}]'
+    # Counters, not rates. For errors and drops the question is never the
+    # rate, it is whether they are moving at all.
+    net system.network.io By network.interface.name \
+        $(( 900000000 + n * 1250000 )) $(( 400000000 + n * 300000 ))
+    # Semconv names the interface differently on this one metric.
+    net system.network.packet.count '{packet}' system.device.name \
+        $(( 4200000 + n * 1100 )) $(( 3100000 + n * 900 ))
+    net system.network.errors '{error}' network.interface.name $(( 7 + n * net_err_growth )) 0
+    net system.network.packet.dropped '{packet}' network.interface.name $(( 3 + n * net_err_growth )) 0
 
-    # Processes ride on the NEWEST sample only. This mirrors what the agent
-    # will do: the collector keeps one snapshot per host and discards the
-    # rest, so attaching a list to every buffered sample would make a
-    # post-outage flush ~85% payload the collector throws away. Producing the
-    # mixed-batch shape here is deliberate — it is the shape with the most
-    # room to be mishandled.
+    # Processes ride on the NEWEST sample only, as mini-bot does it: the
+    # collector keeps one snapshot per host and discards the rest.
     if [ "$i" -eq $(( samples - 1 )) ]; then
-        printf ',"processes":{'
-        printf '"total":284,"threads":1104,'
-        printf '"running":3,"sleeping":279,"blocked":1,"zombie":1,"stopped":0,'
-        printf '"top":['
+        metric system.process.count '{process}' updown
+        point asInt 3 "$(str process.state running)"
+        point asInt 279 "$(str process.state sleeping)"
+        point asInt 1 "$(str process.state blocked)"
+        point asInt 1 "$(str process.state defunct)"
+        point asInt 0 "$(str process.state stopped)"
+        end
+        one vpsm.system.thread.count '{thread}' updown asInt 1104
+        printf ']}]}'
 
-        # cpu_pct is a share of ONE core and legitimately exceeds 100. An
-        # 8-thread process at 780% is the case that a 0-100 validation
-        # anywhere in the stack would wrongly reject, so the harness always
-        # sends it.
-        printf '{"pid":1234,"ppid":1,"name":"postgres","command":"postgres: parallel worker",'
-        printf '"state":"R","uid":70,"user":"postgres","threads":8,'
-        printf '"cpu_pct":780.5,"rss_bytes":545259520,"virtual_bytes":2147483648,"mem_pct":6.3,'
-        printf '"io":{"read_bytes_per_sec":1048576.0,"write_bytes_per_sec":262144.0}},'
-
-        # No "io" key at all: ptrace denied the read. Null, not zero —
-        # rendering it as 0 B/s would turn a permissions problem into a
-        # silently wrong answer.
-        printf '{"pid":2048,"ppid":1,"name":"nginx","command":"nginx: worker process",'
-        printf '"state":"S","uid":33,"user":"www-data","threads":1,'
-        printf '"cpu_pct":12.5,"rss_bytes":104857600,"virtual_bytes":419430400,"mem_pct":1.2},'
-
-        # "user":null — the uid did not resolve to a name. Also null, not
-        # "root" and not an empty string.
-        printf '{"pid":4096,"ppid":1,"name":"mystery","command":"/opt/vendor/bin/daemon --quiet",'
-        printf '"state":"S","uid":60813,"user":null,"threads":2,'
-        printf '"cpu_pct":0.3,"rss_bytes":2147483648,"virtual_bytes":4294967296,"mem_pct":25.0,'
-        printf '"io":{"read_bytes_per_sec":0.0,"write_bytes_per_sec":0.0}},'
-
-        # A kernel thread: bracketed command, no io counters of its own.
-        printf '{"pid":57,"ppid":2,"name":"kworker/3:1","command":"[kworker/3:1]",'
-        printf '"state":"I","uid":0,"user":"root","threads":1,'
-        printf '"cpu_pct":0.1,"rss_bytes":0,"mem_pct":0.0}'
-
-        printf ']}'
+        # Utilization is a share of every core, so 1.95125 on four cores is
+        # the 780.5% of one core the collector should show. Validating either
+        # figure against 100% would reject real data.
+        process 1234 1 postgres 'postgres: parallel worker' R 70 postgres 8 \
+            1.95125 545259520 2147483648 1048576 262144
+        # I/O not measured: ptrace denied the read.
+        process 2048 1 nginx 'nginx: worker process' S 33 www-data 1 \
+            0.03125 104857600 419430400 - -
+        # The uid did not resolve to a name; the I/O really was zero.
+        process 4096 1 mystery '/opt/vendor/bin/daemon --quiet' S 60813 - 2 \
+            0.00075 2147483648 4294967296 0 0
+        # A kernel thread: bracketed command, no I/O counters.
+        process 57 2 kworker/3:1 '[kworker/3:1]' I 0 root 1 \
+            0.00025 0 0 - -
+    else
+        printf ']}]}'
     fi
-
-    printf '}'
     i=$(( i + 1 ))
 done
 
-printf ']}'
-printf '\n'
+printf ']}\n'

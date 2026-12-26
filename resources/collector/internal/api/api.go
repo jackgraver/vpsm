@@ -94,7 +94,7 @@ func Handler(o Options) http.Handler {
 	mux := http.NewServeMux()
 	// Method is part of the pattern, so a GET to the ingest endpoint gets a
 	// 405 from the mux rather than falling through to a handler.
-	mux.HandleFunc("POST "+protocol.ReportsPath, s.authed(s.handleReports))
+	mux.HandleFunc("POST "+protocol.MetricsPath, s.authed(s.handleMetrics))
 	mux.HandleFunc("GET /"+protocol.Version+"/hosts", s.authed(s.handleHosts))
 	mux.HandleFunc("GET /"+protocol.Version+"/hosts/{id}", s.authed(s.handleHost))
 

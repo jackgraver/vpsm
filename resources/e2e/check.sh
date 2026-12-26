@@ -38,8 +38,7 @@ pass=0
 fail=0
 status=
 BODY=$(mktemp)
-BIG=$(mktemp)
-trap 'rm -f "$BODY" "$BIG"' EXIT
+trap 'rm -f "$BODY"' EXIT
 
 ok() { printf '  \033[32mok\033[0m    %s\n' "$1"; pass=$((pass + 1)); }
 no() {
@@ -59,10 +58,11 @@ GET() {
 
 POST() {
     local data=$1; shift
-    status=$(curl -sS -o "$BODY" -w '%{http_code}' \
-        -X POST "$BASE/v1/reports" \
-        -H 'Content-Type: application/json' \
-        "$@" --data-binary "$data")
+    # Over stdin: a batch is larger than a command-line argument may be.
+    status=$(printf '%s' "$data" | curl -sS -o "$BODY" -w '%{http_code}' \
+        -X POST "$BASE/v1/metrics" \
+        -H "Content-Type: ${TYPE:-application/json}" \
+        "$@" --data-binary @-)
 }
 
 # Forwards extra curl arguments, which matters: a version of this that
@@ -109,6 +109,19 @@ body() {
     ok "$what"
 }
 
+# stored <name> <host> <accepted> <duplicate> — OTLP's response has no counts,
+# so they come from the line the collector logs for the host's last report.
+stored() {
+    local what=$1 host=$2 want="accepted=$3 duplicate=$4" line
+    line=$($COMPOSE logs --no-log-prefix collector 2>&1 |
+        grep 'report stored' | grep -E "host=\"?$host\"? " | tail -1)
+    if printf '%s' "$line" | grep -q -- "$want"; then
+        ok "$what"
+    else
+        no "$what" "wanted '$want', logged: ${line:-nothing}"
+    fi
+}
+
 # text <name> <haystack> <grep-pattern...>
 text() {
     local what=$1 hay=$2; shift 2
@@ -128,7 +141,7 @@ section 'reachability'
 GET /healthz
 http 'healthz answers without a token' 200
 
-GET /v1/reports -X GET -H "Authorization: Bearer $TOKEN"
+GET /v1/metrics -X GET -H "Authorization: Bearer $TOKEN"
 http 'GET on the ingest endpoint is a 405, not a handler' 405
 
 # --------------------------------------------------------------------------
@@ -145,15 +158,18 @@ http 'a wrong token is refused' 401 unauthorized
 # --------------------------------------------------------------------------
 section 'rejections carry a code the agent can branch on'
 
-auth_POST '{"host":{"id":"x"},"samples":['
+auth_POST '{"resourceMetrics":[{"resource":{'
 http 'truncated JSON is malformed' 400 malformed
 
-auth_POST '{"host":{"hostname":"nameless"},"samples":[{"at":"2026-01-01T00:00:00Z","cpu":{"ticks":{}},"memory":{"total_bytes":1,"used_bytes":0}}]}'
+TYPE=application/x-protobuf auth_POST "$good"
+http 'a body that is not the protobuf it claims to be is malformed' 400 malformed
+
+auth_POST "$(./agent-sim/gen-report.sh zz-check-nameless 1 | sed 's/"host\.id"/"host.nope"/g')"
 http 'a report with no host.id is refused, never guessed at' 400 invalid
 
 # used > total is the cheapest possible incoherence, and the one that would
 # make every memory percentage downstream nonsense.
-auth_POST '{"host":{"id":"zz-check-invalid"},"samples":[{"at":"2026-01-01T00:00:00Z","cpu":{"ticks":{}},"memory":{"total_bytes":100,"used_bytes":200}}]}'
+auth_POST "$(./agent-sim/gen-report.sh zz-check-invalid 1 | sed 's/"8589934592"/"100"/')"
 http 'memory used above total is refused' 400 invalid
 
 # The whole reason ErrorCode exists: an agent whose clock is wrong and an
@@ -169,13 +185,12 @@ http 'a sample stamped two days ahead is clock_skew, not malformed' 400 clock_sk
 # it gets read. A body of plain junk would fail on its first byte and come
 # back as `malformed`, which is a different contract and would make this check
 # pass for the wrong reason. In the field a 413 means the batch was too big;
-# this is the cheap equivalent, since a full 1024-sample flush is only ~1.4 MB.
-{
-    printf '{"host":{"id":"zz-check-big","hostname":"'
+# this is the cheap equivalent.
+auth_POST "$(
+    printf '{"resourceMetrics":[{"resource":{"attributes":[{"key":"host.id","value":{"stringValue":"'
     head -c 17000000 /dev/zero | tr '\0' 'a'
-    printf '"},"samples":[]}'
-} > "$BIG"
-auth_POST "@$BIG"
+    printf '"}}]}}]}'
+)"
 http 'an oversized body is 413 too_large, not a parse error' 413 too_large
 
 auth_POST "$good" -H 'Content-Encoding: deflate'
@@ -188,20 +203,26 @@ one=$(./agent-sim/gen-report.sh "$CHECK_HOST" 1)
 
 auth_POST "$one"
 http 'a valid report is accepted' 200
-body 'a valid report is accepted as new' '"accepted":1' '"duplicate":0'
+stored 'a valid report is stored as new' "$CHECK_HOST" 1 0
 
 # The property buffering depends on: an agent that does not know whether its
 # flush landed can send it again, and the second attempt is counted rather
 # than erroring or writing the reading twice.
 auth_POST "$one"
 http 'resending the same batch is not an error' 200
-body 'resending the same batch counts as duplicate, not accepted' '"accepted":0' '"duplicate":1'
+stored 'resending the same batch counts as duplicate, not accepted' "$CHECK_HOST" 0 1
 
 # A backfill flush in the shape the agent will actually send it: process list
 # on the newest sample only, absent from the superseded ones.
 auth_POST "$(./agent-sim/gen-report.sh "$BATCH_HOST" 12 100)"
 http 'a backfill batch is accepted' 200
-body 'all 12 samples of a mixed batch land' '"accepted":12'
+stored 'all 12 samples of a mixed batch land' "$BATCH_HOST" 12 0
+
+# OTLP's answer to a resource the collector cannot file: the request
+# succeeds, and says what was left out.
+auth_POST "$(./agent-sim/gen-report.sh "$CHECK_HOST" 1 | sed 's/\(.*\)"host\.id"/\1"host.nope"/')"
+http 'one unusable resource does not sink the request' 200
+body 'an unusable resource is reported as rejected' 'partialSuccess' 'rejectedDataPoints'
 
 # --------------------------------------------------------------------------
 section 'reads'

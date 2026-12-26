@@ -1,5 +1,7 @@
 package protocol
 
+import "encoding/json"
+
 // # Pull transport
 //
 // The collector does not have to run all the time. Agents spool every sample
@@ -14,8 +16,9 @@ package protocol
 // existing login is the authentication, no port is opened on either end,
 // and the agent needs no network code at all.
 //
-// The payload is unchanged: each frame carries an ordinary Report, which
-// goes through exactly the validation and storage path a POST does.
+// Each data frame carries an OTLP metrics request in OTLP/JSON, the same
+// thing a POST to MetricsPath does, and goes through the same decoding,
+// validation and storage.
 //
 // # The stream
 //
@@ -36,11 +39,12 @@ package protocol
 
 // PullFrame is one line of `mini-bot export` output.
 type PullFrame struct {
-	// Report is present on data frames.
-	Report *Report `json:"report,omitempty"`
+	// Metrics is present on data frames: an OTLP ExportMetricsServiceRequest
+	// in OTLP/JSON, for ParseRequest.
+	Metrics json.RawMessage `json:"metrics,omitempty"`
 
 	// Cursor is the agent's spool position for the newest sample in
-	// Report: the value to ack once the report is stored. It is a sequence
+	// Metrics: the value to ack once it is stored. It is a sequence
 	// number, not a timestamp, so a clock stepped backwards cannot make an
 	// ack cover samples the collector never received.
 	Cursor uint64 `json:"cursor,omitempty"`
